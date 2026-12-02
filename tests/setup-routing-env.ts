@@ -1,4 +1,6 @@
-// Normal tests must not inherit opt-in external routing, a live Rex context, or real credentials.
+// Normal tests must not inherit opt-in external routing, a live Rex or kitty
+// context, or real credentials. kitty markers would otherwise let a test reach
+// the developer's running kitty instance through its remote-control socket.
 // Tests of the integration explicitly set their own fake configuration.
 for (const key of Object.keys(process.env)) {
   if (
@@ -8,6 +10,7 @@ for (const key of Object.keys(process.env)) {
     key === "REX_SESSION" ||
     key === "REX_BLOCK" ||
     key === "REX_SERVER" ||
+    key.startsWith("KITTY_") ||
     (key === "TERM_PROGRAM" &&
       process.env.TERM_PROGRAM?.trim().toLowerCase() === "rex")
   ) {

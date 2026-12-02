@@ -173,8 +173,9 @@ source is parsed in the test suite before it is accepted.
 - Scripts are trusted JavaScript, not untrusted-input sandboxes.
 - Workflow jobs are async by default and live only for the current parent
   session. Reload, resume, quit, and new-session transitions cancel them.
-- Process-isolated agents require tmux or Zellij; otherwise the runtime falls
-  back to in-process execution.
+- Process-isolated agents run in the verified current host (tmux, Zellij,
+  Herdr, Herdr Core, WezTerm, Rex, cmux, or kitty) or in detached tmux;
+  otherwise the runtime falls back to in-process execution.
 - Interactive user-question pauses are represented by pending-approval output;
   a workflow cannot suspend and later resume at an `AskUserQuestion` checkpoint.
 - File-writing examples depend on the delegated agents having appropriate read

@@ -301,7 +301,8 @@ Use `/workflow-status` for the full textual status dump, or `/workflow-tree` for
 #### 2. Per-agent visibility
 
 Workflow `agent()` calls default to process isolation. Each process-backed agent
-runs in tmux, Zellij, Herdr, WezTerm, or Rex when the current Rex context is verified and
+runs in the verified current host (tmux, Zellij, Herdr, Herdr Core, WezTerm,
+Rex, cmux, or kitty), or in detached tmux when no host is recognized, and
 is also shown by the interactive sub-agent widget below the editor. A recognized
 but unsupported host is not replaced with another mux. In-process agents still
 forward live `activeTool` / output-preview updates as workflow log events when
@@ -344,18 +345,19 @@ interrupted result wait (`wait_cancelled`) remain distinct from child cancellati
 
 ### Process isolation
 
-By default, each `agent()` call spawns a separate `pi` process inside tmux,
-Zellij, Herdr, WezTerm, or Rex when the current Rex context is verified:
+By default, each `agent()` call spawns a separate `pi` process in the verified
+current host (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, cmux, or kitty),
+or in detached tmux when no host is recognized:
 
 ```js
 await agent(prompt, { label: "verify:claim-x" });
 ```
 
 Ambiguous or unverifiable current-mux ownership rejects the agent attempt. A
-cmux allocation that cannot be confirmed also rejects the attempt: cmux may
-already have created a terminal. Neither case triggers automatic in-process
-fallback. Other process-isolation availability failures retain the existing
-fallback, including when no native mux is installed.
+cmux or kitty allocation that cannot be confirmed also rejects the attempt:
+the terminal may already have created a window. Neither case triggers
+automatic in-process fallback. Other process-isolation availability failures
+retain the existing fallback, including when no native mux is installed.
 
 Use `isolation: "in-process"` only when the workflow explicitly wants the older
 in-process behavior:

@@ -208,10 +208,11 @@ const InteractiveSpawnFields = Type.Object({
         Type.Literal("wezterm"),
         Type.Literal("herdr-core"),
         Type.Literal("cmux"),
+        Type.Literal("kitty"),
       ],
       {
         description:
-          'Which multiplexer backend to use. Omit for "auto": Pi verifies the current pane, terminal, or block through live process ancestry or TTY evidence. Conflicting or unverified host context fails closed. Detached tmux is the fallback only when no host context is recognized. An explicit value overrides auto detection but retains that backend’s launch requirements.',
+          'Which multiplexer backend to use. Omit for "auto": Pi verifies the current pane, terminal, or block (tmux, Zellij, Herdr, Herdr Core, WezTerm, Rex, cmux, or kitty) through live process ancestry or TTY evidence. Conflicting or unverified host context fails closed. Detached tmux is the fallback only when no host context is recognized. An explicit value overrides auto detection but retains that backend’s launch requirements. kitty, explicit or automatic, requires remote control on a unix: listen_on socket; auto uses detached tmux in a kitty window without a unix: KITTY_LISTEN_ON and blocks the launch when that window cannot be verified.',
       },
     ),
   ),
