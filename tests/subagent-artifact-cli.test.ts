@@ -33,12 +33,13 @@ function runCli(
   artDir: string,
   args: string[],
   input?: string,
+  env: NodeJS.ProcessEnv = {},
 ): { status: number; stdout: string; stderr: string } {
   // Write the CLI source to the artifact dir, then invoke it.
   const cliPath = join(artDir, "cli.mjs");
   writeCliScript(cliPath);
   const res = spawnSync("node", [cliPath, ...args], {
-    env: { ...process.env, ARTIFACT_DIR: artDir },
+    env: { ...process.env, ARTIFACT_DIR: artDir, ...env },
     input,
     encoding: "utf8",
   });
@@ -495,4 +496,114 @@ describe("platform process-exit signals", () => {
       }
     },
   );
+});
+
+describe("process-exit control channel cleanup", () => {
+  let root: string;
+  let artifactDir: string;
+  let runtimeDir: string;
+  // The child selected its runtime directory from TMPDIR; so does the CLI.
+  let env: NodeJS.ProcessEnv;
+  const uid = process.getuid!();
+
+  beforeEach(() => {
+    // Short paths keep the socket within the 100-byte sun_path budget.
+    root = mkdtempSync("/tmp/pisa-cli-");
+    artifactDir = join(root, "artifact");
+    mkdirSync(artifactDir, { mode: 0o700 });
+    runtimeDir = join(root, `pisa-${uid}`);
+    env = { TMPDIR: root, XDG_RUNTIME_DIR: undefined };
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** A socket file left behind by a killed listener. */
+  function staleSocket(dir: string, name: string): string {
+    const path = join(dir, name);
+    const script = `require("node:net").createServer().listen(${JSON.stringify(path)}, () => process.kill(process.pid, "SIGKILL"))`;
+    spawnSync(process.execPath, ["-e", script]);
+    expect(statSync(path).isSocket()).toBe(true);
+    return path;
+  }
+
+  function writeDescriptor(socketPath: string): string {
+    const path = join(artifactDir, "channel.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        schemaVersion: 1,
+        socketPath,
+        instanceId: "b".repeat(16),
+        childId: "artifact",
+        pid: 1,
+        protocol: { min: 1, max: 1 },
+      }),
+      { mode: 0o600 },
+    );
+    return path;
+  }
+
+  const exitCli = () =>
+    runCli(artifactDir, ["process-exit", "0"], undefined, env).status;
+  const SOCKET_NAME = `${"a".repeat(12)}-${"b".repeat(16)}.sock`;
+
+  it("removes the descriptor and the socket it names", () => {
+    mkdirSync(runtimeDir, { mode: 0o700 });
+    const socketPath = staleSocket(runtimeDir, SOCKET_NAME);
+    const descriptor = writeDescriptor(socketPath);
+
+    expect(exitCli()).toBe(0);
+
+    expect(existsSync(descriptor)).toBe(false);
+    expect(existsSync(socketPath)).toBe(false);
+    expect(readEvents(artifactPath(root, "artifact")).at(-1)).toMatchObject({
+      type: "process_exited",
+    });
+  });
+
+  it("uses the XDG runtime candidate when one is set", () => {
+    const xdgRuntimeDir = join(root, "xdg", "pi-subagentura");
+    mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+    const socketPath = staleSocket(xdgRuntimeDir, SOCKET_NAME);
+    writeDescriptor(socketPath);
+    env = { ...env, XDG_RUNTIME_DIR: join(root, "xdg") };
+
+    expect(exitCli()).toBe(0);
+
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  it.each([
+    ["a shared runtime directory", 0o755, SOCKET_NAME, true],
+    ["a socket without the generated name", 0o700, "other.sock", true],
+    [
+      "a private directory that is not a runtime candidate",
+      0o700,
+      SOCKET_NAME,
+      false,
+    ],
+  ])("keeps a socket in %s", (_case, mode, name, candidate) => {
+    const dir = candidate ? runtimeDir : join(root, "elsewhere");
+    mkdirSync(dir, { mode });
+    const socketPath = staleSocket(dir, name);
+    const descriptor = writeDescriptor(socketPath);
+
+    expect(exitCli()).toBe(0);
+
+    expect(existsSync(descriptor)).toBe(false);
+    expect(existsSync(socketPath)).toBe(true);
+  });
+
+  it("never unlinks a regular file named by the descriptor", () => {
+    mkdirSync(runtimeDir, { mode: 0o700 });
+    const decoy = join(runtimeDir, SOCKET_NAME);
+    writeFileSync(decoy, "not a socket");
+    writeDescriptor(decoy);
+
+    expect(exitCli()).toBe(0);
+
+    expect(readFileSync(decoy, "utf8")).toBe("not a socket");
+  });
 });

@@ -20,8 +20,12 @@ vi.mock("../src/helpers", async (importOriginal) => {
 import registerExtension from "../src/subagent";
 import { parseArgs } from "@earendil-works/pi-coding-agent";
 import {
+  CONTROL_CHANNEL_ENV,
+  CONTROL_CHANNEL_OPT_OUT_FLAG,
   HIDE_AGENT_LIST_FLAG,
   isAgentListHidden,
+  isControlChannelEnabled,
+  resolveControlChannelSetting,
   MAX_DEPTH_FLAG,
   isTelemetryEnabled,
   readExtensionSettings,
@@ -162,6 +166,13 @@ describe("generic extension settings", () => {
             defaultValue: "true",
             values: ["false", "true"],
           },
+          {
+            id: "control-channel",
+            label: "Control channel",
+            description: expect.stringContaining("project-local"),
+            defaultValue: "true",
+            values: ["false", "true"],
+          },
         ],
       },
     );
@@ -183,6 +194,13 @@ describe("generic extension settings", () => {
       description: expect.stringContaining("Disable anonymous"),
       type: "boolean",
     });
+    expect(api.registerFlag).toHaveBeenCalledWith(
+      CONTROL_CHANNEL_OPT_OUT_FLAG,
+      {
+        description: expect.stringContaining("control channel"),
+        type: "boolean",
+      },
+    );
 
     expect(readTestSettings(api as any)).toEqual({
       maxDepth: 2,
@@ -890,5 +908,156 @@ describe("generic extension settings", () => {
       "ctrl+alt+a",
       expect.anything(),
     );
+  });
+});
+
+describe("control-channel setting", () => {
+  let sandbox!: SettingsSandbox;
+  let previousEnv: string | undefined;
+
+  beforeEach(() => {
+    sandbox = makeSettingsSandbox();
+    previousEnv = process.env[CONTROL_CHANNEL_ENV];
+    delete process.env[CONTROL_CHANNEL_ENV];
+  });
+
+  afterEach(() => {
+    if (previousEnv === undefined) delete process.env[CONTROL_CHANNEL_ENV];
+    else process.env[CONTROL_CHANNEL_ENV] = previousEnv;
+    rmSync(sandbox.root, { recursive: true, force: true });
+  });
+
+  function writeScope(scope: "local" | "global", value: unknown): void {
+    const path =
+      scope === "global"
+        ? join(sandbox.agentDir, "settings-extensions.json")
+        : join(sandbox.cwd, ".pi", "settings-extensions.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ "pi-subagentura": { "control-channel": value } }),
+    );
+  }
+
+  function resolve(
+    getFlag: (name: string) => unknown = () => undefined,
+    onInvalid?: InvalidSettingReporter,
+  ) {
+    return resolveControlChannelSetting(
+      mockApi(getFlag) as any,
+      { cwd: sandbox.cwd, agentDir: sandbox.agentDir },
+      onInvalid,
+    );
+  }
+
+  it("defaults to enabled", () => {
+    expect(resolve()).toEqual({ enabled: true, source: "default" });
+  });
+
+  it("resolves project-local before global in both directions", () => {
+    writeScope("global", "false");
+    expect(resolve()).toEqual({ enabled: false, source: "global" });
+    writeScope("local", "true");
+    expect(resolve()).toEqual({ enabled: true, source: "local" });
+    writeScope("global", "true");
+    writeScope("local", "false");
+    expect(resolve()).toEqual({ enabled: false, source: "local" });
+  });
+
+  it("reads only the global file without an authoritative cwd", () => {
+    writeScope("local", "false");
+    expect(
+      resolveControlChannelSetting(mockApi() as any, {
+        agentDir: sandbox.agentDir,
+      }),
+    ).toEqual({ enabled: true, source: "default" });
+  });
+
+  it("ignores an invalid candidate without exposing it", () => {
+    writeScope("global", "false");
+    writeScope("local", "private-invalid-channel");
+    const onInvalid = vi.fn();
+
+    expect(resolve(undefined, onInvalid)).toEqual({
+      enabled: false,
+      source: "global",
+    });
+    expect(onInvalid).toHaveBeenCalledWith(
+      expect.stringContaining("control-channel"),
+    );
+    expect(JSON.stringify(onInvalid.mock.calls)).not.toContain(
+      "private-invalid-channel",
+    );
+  });
+
+  it("reports an unchanged invalid value once across maintenance passes", () => {
+    writeScope("local", "private-invalid-channel");
+    const storage = { cwd: sandbox.cwd, agentDir: sandbox.agentDir };
+    const invalidReports = () =>
+      mockDebugLog.mock.calls.filter(
+        ([level, event, data]) =>
+          level === "warn" &&
+          event === "extension_setting_invalid" &&
+          (data as { setting?: unknown }).setting === "control-channel",
+      ).length;
+    mockDebugLog.mockClear();
+
+    for (let tick = 0; tick < 3; tick += 1) {
+      expect(isControlChannelEnabled(mockApi() as any, storage)).toBe(true);
+    }
+    expect(invalidReports()).toBe(1);
+
+    writeScope("local", 42);
+    isControlChannelEnabled(mockApi() as any, storage);
+    isControlChannelEnabled(mockApi() as any, storage);
+    expect(invalidReports()).toBe(2);
+
+    // A value fixed and broken again is a new episode.
+    writeScope("local", "true");
+    isControlChannelEnabled(mockApi() as any, storage);
+    writeScope("local", 42);
+    isControlChannelEnabled(mockApi() as any, storage);
+    expect(invalidReports()).toBe(3);
+  });
+
+  it("lets the opt-out flag override a persisted true", () => {
+    writeScope("local", "true");
+    expect(
+      resolve((name) => (name === CONTROL_CHANNEL_OPT_OUT_FLAG ? true : false)),
+    ).toEqual({ enabled: false, source: "flag" });
+  });
+
+  it.each(["0", "false", "OFF", " no "])(
+    "treats %j in the environment as a kill switch",
+    (value) => {
+      writeScope("local", "true");
+      process.env[CONTROL_CHANNEL_ENV] = value;
+      expect(resolve()).toEqual({ enabled: false, source: "env" });
+    },
+  );
+
+  it("does not let a truthy environment value override a persisted false", () => {
+    writeScope("global", "false");
+    process.env[CONTROL_CHANNEL_ENV] = "1";
+    expect(resolve()).toEqual({ enabled: false, source: "global" });
+  });
+
+  it("reads non-throwing for the maintenance pass", () => {
+    const pi = {
+      getFlag: () => {
+        throw new Error("flag store unavailable");
+      },
+    };
+    expect(
+      isControlChannelEnabled(pi as any, {
+        cwd: sandbox.cwd,
+        agentDir: sandbox.agentDir,
+      }),
+    ).toBe(false);
+    expect(
+      isControlChannelEnabled(mockApi() as any, {
+        cwd: sandbox.cwd,
+        agentDir: sandbox.agentDir,
+      }),
+    ).toBe(true);
   });
 });

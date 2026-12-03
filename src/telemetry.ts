@@ -17,7 +17,7 @@ import { parseJsonRecord } from "./json-input";
 import { assertNever } from "./assert-never";
 
 export const TELEMETRY_ENDPOINT = "https://us.i.posthog.com/i/v0/e/";
-export const TELEMETRY_SCHEMA_VERSION = 10;
+export const TELEMETRY_SCHEMA_VERSION = 11;
 const TELEMETRY_PROJECT_TOKEN =
   "phc_B4H7xPiFbwPJmKbdeQtk7FeP3PnQF5AMpQJXCgGYeqFR";
 const TELEMETRY_TIMEOUT_MS = 1_500;
@@ -68,6 +68,12 @@ export type TelemetryInvocationSource =
   | "workflow";
 export type TelemetryCompletionPolicy = "inline" | "each" | "group";
 export type TelemetryAgentStatus = "success" | "error" | "cancelled";
+/** Which parent-to-child path carried a follow-up message. */
+export type TelemetryMessageTransport = "channel" | "mux";
+const TELEMETRY_MESSAGE_TRANSPORTS: readonly TelemetryMessageTransport[] = [
+  "channel",
+  "mux",
+];
 export type TelemetryResultSource = "in-process" | "interactive" | "workflow";
 export type TelemetryDelivery = "manifest" | "notification";
 export type TelemetryCompletionFailureStage =
@@ -352,6 +358,7 @@ export type TelemetryEvent =
   | {
       event: "interactive_message_sent";
       direction: "parent_to_child";
+      transport: TelemetryMessageTransport;
       count: number;
     }
   | ({
@@ -828,6 +835,16 @@ export function sanitizeTelemetryErrorCategory(
     : "unknown";
 }
 
+/** Never forward arbitrary transport labels into telemetry. */
+export function sanitizeTelemetryMessageTransport(
+  value: unknown,
+): TelemetryMessageTransport | "unknown" {
+  return typeof value === "string" &&
+    TELEMETRY_MESSAGE_TRANSPORTS.includes(value as TelemetryMessageTransport)
+    ? (value as TelemetryMessageTransport)
+    : "unknown";
+}
+
 /** Never forward arbitrary error stages into telemetry. */
 export function sanitizeTelemetryErrorStage(
   value: unknown,
@@ -1165,6 +1182,7 @@ export function buildTelemetryPayload(
       properties = {
         ...common,
         direction: event.direction,
+        transport: sanitizeTelemetryMessageTransport(event.transport),
         count: boundedCount(event.count, 128),
       };
       break;

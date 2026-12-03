@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { encodeChannelKey, parseChannelKey } from "./control-channel-protocol";
 import { parseJsonValue } from "./json-input";
 
 export const CHILD_ARTIFACT_BOOTSTRAP_ENV = "PI_SUBAGENTURA_ARTIFACT_BOOTSTRAP";
@@ -25,12 +26,28 @@ const BOOTSTRAP_NAME = /^\.child-artifact-bootstrap-[a-f0-9]{16}\.json$/;
 const CLAIM_NAME =
   /^\.child-artifact-bootstrap-[a-f0-9]{16}\.json\.claimed-(\d+)-[a-f0-9]{16}$/;
 const OWNERS_KEY = "__piSubagenturaRuntimeChildArtifactOwners";
+const CHANNEL_KEYS_KEY = Symbol.for("pi-subagentura.childChannelKeys");
 const ownershipBrand = Symbol("childArtifactOwnership.validated");
 
+/**
+ * `channelKey` is optional and does not change the schema version: older
+ * children ignore unknown fields, and older parents simply omit it.
+ */
 type BootstrapEnvelope = {
   schemaVersion: typeof CHILD_ARTIFACT_BOOTSTRAP_SCHEMA_VERSION;
   artifactDir: string;
+  channelKey?: string;
 };
+
+interface ValidatedEnvelope {
+  readonly artifactDir: string;
+  readonly channelKey: Buffer | undefined;
+}
+
+export interface ChildArtifactBootstrapOptions {
+  /** 32-byte control channel key; omitted when the channel is disabled. */
+  readonly channelKey?: Buffer;
+}
 
 export interface ChildArtifactOwnership {
   readonly artifactDir: string;
@@ -48,6 +65,19 @@ interface RuntimeOwnersGlobal {
 function runtimeOwners(): Map<string, ChildArtifactOwnership> {
   const state = globalThis as typeof globalThis & RuntimeOwnersGlobal;
   return (state[OWNERS_KEY] ??= new Map());
+}
+
+interface RuntimeChannelKeysGlobal {
+  [CHANNEL_KEYS_KEY]?: WeakMap<ChildArtifactOwnership, Buffer>;
+}
+
+/**
+ * Process-wide like the owners map, so every package copy sees the key that
+ * the first copy claimed. Keyed by the authoritative ownership object.
+ */
+function runtimeChannelKeys(): WeakMap<ChildArtifactOwnership, Buffer> {
+  const state = globalThis as typeof globalThis & RuntimeChannelKeysGlobal;
+  return (state[CHANNEL_KEYS_KEY] ??= new WeakMap());
 }
 
 function readBoundedJson(descriptor: number): unknown {
@@ -70,7 +100,7 @@ function readBoundedJson(descriptor: number): unknown {
   return parseJsonValue(buffer.subarray(0, offset).toString("utf8"));
 }
 
-function validateEnvelope(value: unknown): string {
+function validateEnvelope(value: unknown): ValidatedEnvelope {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Invalid child artifact bootstrap envelope");
   }
@@ -85,10 +115,23 @@ function validateEnvelope(value: unknown): string {
   ) {
     throw new Error("Invalid child artifact bootstrap target");
   }
-  return resolve(raw.artifactDir);
+  return {
+    artifactDir: resolve(raw.artifactDir),
+    channelKey: envelopeChannelKey(raw.channelKey),
+  };
 }
 
-function readClaimedBootstrap(path: string): string {
+/**
+ * A malformed key only disables the control channel: the child still starts
+ * with multiplexer input and artifact polling, and the parent, which finds no
+ * descriptor, falls back the same way. This module stays free of the Pi SDK
+ * graph, so the endpoint reports the missing key instead of logging here.
+ */
+function envelopeChannelKey(value: unknown): Buffer | undefined {
+  return value === undefined ? undefined : parseChannelKey(value);
+}
+
+function readClaimedBootstrap(path: string): ValidatedEnvelope {
   const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
   const descriptor = openSync(path, flags);
   try {
@@ -132,7 +175,10 @@ function cleanupClaim(path: string | undefined): void {
   }
 }
 
-export function writeChildArtifactBootstrap(artifactDir: string): string {
+export function writeChildArtifactBootstrap(
+  artifactDir: string,
+  options: ChildArtifactBootstrapOptions = {},
+): string {
   const targetDir = resolve(artifactDir);
   const suffix = randomBytes(8).toString("hex");
   const path = join(targetDir, `.child-artifact-bootstrap-${suffix}.json`);
@@ -140,6 +186,9 @@ export function writeChildArtifactBootstrap(artifactDir: string): string {
   const envelope: BootstrapEnvelope = {
     schemaVersion: CHILD_ARTIFACT_BOOTSTRAP_SCHEMA_VERSION,
     artifactDir: targetDir,
+    ...(options.channelKey
+      ? { channelKey: encodeChannelKey(options.channelKey) }
+      : {}),
   };
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   try {
@@ -188,9 +237,9 @@ export function acquireRuntimeChildArtifactOwnership():
     if (existsSync(join(artifactRoot, ".cancelled"))) {
       throw new Error("Child artifact bootstrap belongs to a cancelled child");
     }
-    const bootstrapArtifactDir = readClaimedBootstrap(claimPath);
+    const envelope = readClaimedBootstrap(claimPath);
     claimPath = undefined;
-    if (realpathSync(bootstrapArtifactDir) !== artifactRoot) {
+    if (realpathSync(envelope.artifactDir) !== artifactRoot) {
       throw new Error("Child artifact bootstrap targets another artifact");
     }
     const ownership = Object.freeze({
@@ -199,6 +248,9 @@ export function acquireRuntimeChildArtifactOwnership():
       [ownershipBrand]: true as const,
     });
     runtimeOwners().set(artifactRoot, ownership);
+    if (envelope.channelKey) {
+      runtimeChannelKeys().set(ownership, envelope.channelKey);
+    }
     return ownership;
   } catch (error) {
     cleanupClaim(claimPath);
@@ -219,6 +271,18 @@ export function isCurrentChildArtifactOwnership(
     typeof candidate.artifactDir === "string" &&
     runtimeOwners().get(candidate.artifactDir) === candidate
   );
+}
+
+/**
+ * The control channel key claimed with this ownership, or undefined when the
+ * parent issued none. Only the authoritative ownership object yields a key.
+ */
+export function childChannelKeyFor(
+  ownership: ChildArtifactOwnership,
+): Buffer | undefined {
+  if (!isCurrentChildArtifactOwnership(ownership)) return undefined;
+  const key = runtimeChannelKeys().get(ownership);
+  return key ? Buffer.from(key) : undefined;
 }
 
 function claimOwnerIsAlive(pid: number): boolean {
@@ -261,4 +325,6 @@ export function retireChildArtifactBootstraps(artifactDir: string): void {
 
 export function resetRuntimeChildArtifactOwnershipForTests(): void {
   runtimeOwners().clear();
+  const state = globalThis as typeof globalThis & RuntimeChannelKeysGlobal;
+  delete state[CHANNEL_KEYS_KEY];
 }

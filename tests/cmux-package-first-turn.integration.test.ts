@@ -85,7 +85,7 @@ function installTarball(root: string, agentDir: string): string {
   return packageInstall;
 }
 
-function prepareFixture(root: string) {
+function prepareFixture(root: string, runtimeRoot: string) {
   const project = join(root, "project");
   const agentDir = join(root, "agent");
   const restrictedBin = join(root, "restricted-bin");
@@ -131,6 +131,10 @@ function prepareFixture(root: string) {
     SUBAGENTURA_E2E_API_KEY: "subagentura-cmux-package-test-key",
     SUBAGENTURA_E2E_LOG: providerLog,
     SUBAGENTURA_E2E_NETWORK_LOG: networkLog,
+    // TMPDIR is too long for a socket path on macOS; inject a short runtime
+    // directory, the only place the guard admits channel sockets.
+    XDG_RUNTIME_DIR: runtimeRoot,
+    SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR: join(runtimeRoot, "pi-subagentura"),
     NODE_OPTIONS: `--require=${NETWORK_GUARD}`,
   };
   writeFileSync(
@@ -302,129 +306,165 @@ function assertTurn(
   );
 }
 
-it("runs the installed cmux tools after delayed child visibility through one multiline follow-up", async () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-cmux-package-"));
-  let fixture: ReturnType<typeof startFixture> | undefined;
-  try {
-    const paths = prepareFixture(root);
-    fixture = startFixture(root, paths);
-    await fixture.ready;
-    const state = await waitFor("child registration", () =>
-      cmuxState(paths.project),
-    );
-    expect(state).toMatchObject({
-      paneId: CHILD_SURFACE_ID,
-      muxServer: paths.socketPath,
-      muxSession: WORKSPACE_ID,
-    });
-    expect(
-      existsSync(join(paths.packageInstall, "src/multiplexer-cmux.ts")),
-    ).toBe(true);
-    const eventsPath = join(String(state.artifactDir), "events.ndjson");
-    const first = await waitFor("first completion", () => {
-      const events = readEvents(eventsPath);
-      return events.some((event) => event.type === "completion")
-        ? events
-        : undefined;
-    });
-    assertTurn(state, 1, first);
-    const methods = readEvents(fixture.requestLog).map(({ method }) => method);
-    expect(
-      methods.filter(
-        (method) => method === "surface.create" || method === "surface.split",
-      ),
-    ).toEqual(["surface.create"]);
-    expect(
-      methods.slice(
-        methods.indexOf("surface.create") + 1,
-        methods.indexOf("terminal.paste"),
-      ),
-    ).toEqual([
-      "surface.list", // Initially absent.
-      "surface.list", // Exact terminal becomes visible.
-      "surface.list", // Revalidate before input.
-    ]);
-    expect(
-      methods.filter((method) => method === "terminal.paste"),
-    ).toHaveLength(1);
-    expect(
-      methods.filter((method) => method === "surface.send_key"),
-    ).toHaveLength(1);
-    expect(readFileSync(paths.piArgsLog, "utf8")).toContain("--session");
-    expect(
-      readFileSync(
-        join(String(state.artifactDir), "cmux-package-child-launch.sh"),
-        "utf8",
-      ),
-    ).toContain(`export PATH=${quote(paths.environment.PATH)}`);
+it.each(["channel", "mux"] as const)(
+  "runs the installed cmux tools after delayed child visibility through one multiline follow-up (%s delivery)",
+  async (delivery) => {
+    const root = mkdtempSync(join(tmpdir(), "pi-cmux-package-"));
+    const runtimeRoot = mkdtempSync("/tmp/pisa-e2e-");
+    let fixture: ReturnType<typeof startFixture> | undefined;
+    try {
+      const paths = prepareFixture(root, runtimeRoot);
+      if (delivery === "mux") {
+        // The kill switch: the parent issues no key, so the follow-up is pasted.
+        Object.assign(paths.environment, {
+          PI_SUBAGENTURA_CONTROL_CHANNEL: "0",
+        });
+      }
+      fixture = startFixture(root, paths);
+      await fixture.ready;
+      const state = await waitFor("child registration", () =>
+        cmuxState(paths.project),
+      );
+      expect(state).toMatchObject({
+        paneId: CHILD_SURFACE_ID,
+        muxServer: paths.socketPath,
+        muxSession: WORKSPACE_ID,
+      });
+      expect(
+        existsSync(join(paths.packageInstall, "src/multiplexer-cmux.ts")),
+      ).toBe(true);
+      const eventsPath = join(String(state.artifactDir), "events.ndjson");
+      const first = await waitFor("first completion", () => {
+        const events = readEvents(eventsPath);
+        return events.some((event) => event.type === "completion")
+          ? events
+          : undefined;
+      });
+      assertTurn(state, 1, first);
+      const methods = readEvents(fixture.requestLog).map(
+        ({ method }) => method,
+      );
+      expect(
+        methods.filter(
+          (method) => method === "surface.create" || method === "surface.split",
+        ),
+      ).toEqual(["surface.create"]);
+      expect(
+        methods.slice(
+          methods.indexOf("surface.create") + 1,
+          methods.indexOf("terminal.paste"),
+        ),
+      ).toEqual([
+        "surface.list", // Initially absent.
+        "surface.list", // Exact terminal becomes visible.
+        "surface.list", // Revalidate before input.
+      ]);
+      expect(
+        methods.filter((method) => method === "terminal.paste"),
+      ).toHaveLength(1);
+      expect(
+        methods.filter((method) => method === "surface.send_key"),
+      ).toHaveLength(1);
+      expect(readFileSync(paths.piArgsLog, "utf8")).toContain("--session");
+      expect(
+        readFileSync(
+          join(String(state.artifactDir), "cmux-package-child-launch.sh"),
+          "utf8",
+        ),
+      ).toContain(`export PATH=${quote(paths.environment.PATH)}`);
 
-    // Do not send a follow-up during the first turn. Wait for the parent
-    // poller to consume its completion through the asynchronous mux probe.
-    const firstEnd = statSync(eventsPath).size;
-    await waitFor("parent poll of the first completion", () => {
-      const cursor = cmuxState(paths.project)?.eventByteCursor;
-      return typeof cursor === "number" && cursor >= firstEnd
-        ? true
-        : undefined;
-    });
-    await sendToParent(paths.socketPath, "surface.send_text", {
-      text: "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]",
-    });
-    await sendToParent(paths.socketPath, "surface.send_key", { key: "enter" });
-    const second = await waitFor("follow-up completion", () => {
-      const events = readEvents(eventsPath);
-      return events.filter((event) => event.type === "completion").length >= 2
-        ? events
-        : undefined;
-    });
-    assertTurn(state, 2, second);
-    expect(
-      second.filter((event) => event.type === "turn_started"),
-    ).toHaveLength(2);
-    expect(
-      new Set(
-        second
-          .filter((event) => event.type === "completion")
-          .map((event) => event.turnId),
-      ).size,
-    ).toBe(2);
-    const childRequests = readEvents(fixture.requestLog).filter(
-      (request) =>
-        (request.params as { surface_id?: string }).surface_id ===
-        CHILD_SURFACE_ID,
-    );
-    const paste = childRequests.filter(
-      (request) => request.method === "terminal.paste",
-    );
-    expect(paste).toHaveLength(2);
-    expect(paste[1]?.params).toMatchObject({
-      submit_key: "none",
-      text: expect.stringContaining(
-        "two lines:\n[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]",
-      ),
-    });
-    expect(
-      readEvents(paths.networkLog).filter((record) => record.kind !== "armed"),
-    ).toEqual([]);
-  } catch (error) {
-    const logs = [
-      "socket-requests.ndjson",
-      "provider.ndjson",
-      "network.ndjson",
-      `${PARENT_SURFACE_ID}.log`,
-      `${CHILD_SURFACE_ID}.log`,
-    ]
-      .filter((name) => existsSync(join(root, name)))
-      .map(
-        (name) =>
-          `${name}:\n${readFileSync(join(root, name), "utf8").slice(-4000)}`,
-      )
-      .join("\n");
-    throw new Error(`${String(error)}\n${logs}`, { cause: error });
-  } finally {
-    // The server closes only after reaping both fixture-owned PTYs. Removing
-    // scratch directories while a Pi/wrapper can still write causes ENOTEMPTY.
-    await fixture?.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-}, 65_000);
+      // Do not send a follow-up during the first turn. Wait for the parent
+      // poller to consume its completion through the asynchronous mux probe.
+      const firstEnd = statSync(eventsPath).size;
+      await waitFor("parent poll of the first completion", () => {
+        const cursor = cmuxState(paths.project)?.eventByteCursor;
+        return typeof cursor === "number" && cursor >= firstEnd
+          ? true
+          : undefined;
+      });
+      await sendToParent(paths.socketPath, "surface.send_text", {
+        text: "[E2E:CMUX_INTERACTIVE_FOLLOWUP_PARENT]",
+      });
+      await sendToParent(paths.socketPath, "surface.send_key", {
+        key: "enter",
+      });
+      const second = await waitFor("follow-up completion", () => {
+        const events = readEvents(eventsPath);
+        return events.filter((event) => event.type === "completion").length >= 2
+          ? events
+          : undefined;
+      });
+      assertTurn(state, 2, second);
+      expect(
+        second.filter((event) => event.type === "turn_started"),
+      ).toHaveLength(2);
+      expect(
+        new Set(
+          second
+            .filter((event) => event.type === "completion")
+            .map((event) => event.turnId),
+        ).size,
+      ).toBe(2);
+      const childRequests = readEvents(fixture.requestLog).filter(
+        (request) =>
+          (request.params as { surface_id?: string }).surface_id ===
+          CHILD_SURFACE_ID,
+      );
+      const paste = childRequests.filter(
+        (request) => request.method === "terminal.paste",
+      );
+      if (delivery === "channel") {
+        // The packaged child opened its control channel, so the follow-up went
+        // through it rather than the terminal: the only paste is the launch
+        // command, and the multiline text reached the child's Pi intact.
+        expect(paste).toHaveLength(1);
+        expect(
+          childRequests.filter(
+            (request) => request.method === "surface.send_key",
+          ),
+        ).toHaveLength(1);
+        expect(JSON.stringify(readEvents(String(state.sessionFile)))).toContain(
+          JSON.stringify("two lines:\n[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]").slice(
+            1,
+            -1,
+          ),
+        );
+      } else {
+        expect(paste).toHaveLength(2);
+        expect(paste[1]?.params).toMatchObject({
+          submit_key: "none",
+          text: expect.stringContaining(
+            "two lines:\n[E2E:CHILD_CMUX_PACKAGE_FOLLOWUP]",
+          ),
+        });
+      }
+      expect(
+        readEvents(paths.networkLog).filter(
+          (record) => record.kind !== "armed",
+        ),
+      ).toEqual([]);
+    } catch (error) {
+      const logs = [
+        "socket-requests.ndjson",
+        "provider.ndjson",
+        "network.ndjson",
+        `${PARENT_SURFACE_ID}.log`,
+        `${CHILD_SURFACE_ID}.log`,
+      ]
+        .filter((name) => existsSync(join(root, name)))
+        .map(
+          (name) =>
+            `${name}:\n${readFileSync(join(root, name), "utf8").slice(-4000)}`,
+        )
+        .join("\n");
+      throw new Error(`${String(error)}\n${logs}`, { cause: error });
+    } finally {
+      // The server closes only after reaping both fixture-owned PTYs. Removing
+      // scratch directories while a Pi/wrapper can still write causes ENOTEMPTY.
+      await fixture?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(runtimeRoot, { recursive: true, force: true });
+    }
+  },
+  65_000,
+);

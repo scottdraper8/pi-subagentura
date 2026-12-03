@@ -32,7 +32,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from "node:path";
 import isPathInside from "is-path-inside";
 import { debugLog } from "./helpers";
 import type { MuxName } from "./multiplexer";
@@ -53,6 +60,10 @@ import {
 } from "./telemetry";
 import { parseJsonRecord, parseJsonValue } from "./json-input";
 import { assertNever } from "./assert-never";
+import {
+  defaultChannelKeyDirectory,
+  removeChannelKey,
+} from "./control-channel-paths";
 export { assertNever } from "./assert-never";
 
 /** Current schema version for the interactive state file. */
@@ -1342,6 +1353,29 @@ function discoverArtifactRoots(realRoot: string): string[] {
   return [...roots];
 }
 
+/**
+ * The parent's channel key lives in a private sibling of the artifacts root,
+ * named by a hash of the artifact path as written at launch. Cleanup sees the
+ * realpath, so try the caller's spelling of the same directory too.
+ */
+function removeArtifactChannelKey(
+  artifactDirs: readonly string[],
+  result: CleanupResult,
+): void {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  for (const artifactDir of new Set(artifactDirs)) {
+    const keyDir = defaultChannelKeyDirectory(artifactDir);
+    if (!keyDir.ok) continue;
+    const removal = removeChannelKey(keyDir.dir, artifactDir, uid);
+    if (!removal.removed && removal.reason !== "missing") {
+      result.errors.push(
+        `control channel key for ${basename(artifactDir)} not removed: ${removal.reason}`,
+      );
+    }
+  }
+}
+
 function cleanupArtifactRoot(
   artifactRoot: string,
   realRoot: string,
@@ -1349,6 +1383,7 @@ function cleanupArtifactRoot(
   activeIds: Set<string> | undefined,
   result: CleanupResult,
   options?: CleanupOptions,
+  lexicalRoot: string = realRoot,
 ): void {
   let entries: string[];
   try {
@@ -1419,6 +1454,10 @@ function cleanupArtifactRoot(
       // Past all checks — delete (or dry-run report).
       if (!options?.dryRun) {
         rmSync(candidate, { recursive: true, force: true });
+        removeArtifactChannelKey(
+          [candidate, join(lexicalRoot, relative(realRoot, candidate))],
+          result,
+        );
       }
       result.removed++;
     } catch (err) {
@@ -1471,6 +1510,7 @@ export function cleanupOldArtifacts(
       activeIds,
       result,
       options,
+      resolve(rootDir),
     );
   }
 

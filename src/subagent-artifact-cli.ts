@@ -14,7 +14,9 @@
  *   done <exitCode>             — write a `done` event with the child's exit code
  *   error "<message>"           — write an `error` event
  *   cancelled                   — write a `cancelled` event
- *   process-exit <exitCode>     — record process exit and, when needed, completion
+ *   process-exit <exitCode>     — record process exit and, when needed, completion;
+ *                                 then remove the control channel descriptor and
+ *                                 the socket it names
  *
  * Exit codes: 0 on success, 2 on usage error (missing env var / unknown cmd).
  */
@@ -28,6 +30,10 @@ import {
   MAX_TOOL_NAME_LENGTH,
   MAX_TURN_ID_LENGTH,
 } from "./artifact";
+import {
+  CHANNEL_DESCRIPTOR_FILE,
+  SOCKET_NAME_PATTERN,
+} from "./control-channel-paths";
 
 /**
  * The body of the CLI as a string, written verbatim to
@@ -44,6 +50,7 @@ import {
   constants,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -51,11 +58,12 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
-import { constants as osConstants } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { constants as osConstants, tmpdir } from "node:os";
 
 const dir = process.env.ARTIFACT_DIR;
 if (!dir) {
@@ -180,6 +188,77 @@ const withCompletionLock = (operation) => {
   } finally {
     rmSync(completionLock, { recursive: true, force: true });
   }
+};
+const CHANNEL_DESCRIPTOR_FILE = "${CHANNEL_DESCRIPTOR_FILE}";
+const SOCKET_NAME_PATTERN = /${SOCKET_NAME_PATTERN.source}/;
+const MAX_CHANNEL_DESCRIPTOR_BYTES = 4096;
+const channelSocketPath = (descriptorFile, uid) => {
+  let fd;
+  try {
+    fd = openSync(descriptorFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const metadata = fstatSync(fd);
+    if (!metadata.isFile() || metadata.uid !== uid || metadata.size > MAX_CHANNEL_DESCRIPTOR_BYTES) {
+      return undefined;
+    }
+    const buffer = Buffer.alloc(metadata.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const bytesRead = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const value = JSON.parse(buffer.subarray(0, offset).toString("utf8"));
+    return typeof value?.socketPath === "string" ? value.socketPath : undefined;
+  } catch {
+    return undefined; // a missing or malformed descriptor names no socket
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* the descriptor was already read */ }
+    }
+  }
+};
+// Mirrors runtimeDirectoryCandidates in control-channel-paths.ts: the child Pi
+// selected its runtime directory from these, with this same environment.
+const runtimeDirCandidates = (uid) => {
+  const candidates = [];
+  const xdg = process.env.XDG_RUNTIME_DIR;
+  if (xdg && isAbsolute(xdg)) candidates.push(join(xdg, "pi-subagentura"));
+  for (const root of [tmpdir(), "/tmp"]) {
+    if (isAbsolute(root)) candidates.push(join(root, "pisa-" + uid));
+  }
+  return candidates.map((candidate) => resolve(candidate));
+};
+// The child process has exited, so its control channel is gone. Unlink the
+// socket only as a generated name in one of the runtime directory candidates,
+// private and owned by this user, mirroring the endpoint's own unlink checks.
+const removeControlChannel = () => {
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid === undefined) return;
+  const descriptorFile = join(dir, CHANNEL_DESCRIPTOR_FILE);
+  const socketPath = channelSocketPath(descriptorFile, uid);
+  if (
+    socketPath &&
+    isAbsolute(socketPath) &&
+    SOCKET_NAME_PATTERN.test(basename(socketPath)) &&
+    runtimeDirCandidates(uid).includes(dirname(resolve(socketPath)))
+  ) {
+    try {
+      const runtimeDir = lstatSync(dirname(socketPath));
+      const socket = lstatSync(socketPath);
+      if (
+        runtimeDir.isDirectory() &&
+        runtimeDir.uid === uid &&
+        (runtimeDir.mode & 0o077) === 0 &&
+        socket.isSocket() &&
+        socket.uid === uid
+      ) {
+        unlinkSync(socketPath);
+      }
+    } catch {
+      /* already removed by the endpoint, or not ours to remove */
+    }
+  }
+  try { rmSync(descriptorFile, { force: true }); } catch { /* best-effort; the parent rechecks the socket */ }
 };
 const completed = () =>
   readEvents().some((event) =>
@@ -324,6 +403,7 @@ switch (cmd) {
       exitCode,
       ...diagnostics,
     });
+    removeControlChannel();
     break;
   }
   default:

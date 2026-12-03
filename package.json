@@ -98,6 +98,7 @@
     "src/tools/orchestrator.ts",
     "src/tools/orchestrator-router.ts",
     "src/interactive-tmux.ts",
+    "src/interactive-delivery.ts",
     "src/interactive-supervisor-registration.ts",
     "src/interactive-supervisor-ui.ts",
     "src/interactive-lineage.ts",
@@ -146,7 +147,11 @@
     "src/abortable-wait.ts",
     "src/cancel-all-flows.ts",
     "src/cancel-all-flows-registration.ts",
-    "src/cancellation-snapshots.ts"
+    "src/cancellation-snapshots.ts",
+    "src/control-channel-protocol.ts",
+    "src/control-channel-paths.ts",
+    "src/control-channel-client.ts",
+    "src/control-channel-endpoint.ts"
   ],
   "engines": {
     "node": ">=22.23.2"

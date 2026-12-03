@@ -32,6 +32,7 @@ function runConsumer(
   testFile: string,
   markerEnvironment: MarkerEnvironment,
   markerPath: string,
+  controlChannelDir: string,
 ) {
   const childEnvironment: typeof process.env = {
     ...process.env,
@@ -42,6 +43,9 @@ function runConsumer(
   delete childEnvironment.PI_TELEMETRY_GUARD_POSITIVE_MARKER;
   delete childEnvironment.PI_TELEMETRY_GUARD_NEGATIVE_MARKER;
   childEnvironment[markerEnvironment] = markerPath;
+  // The mandatory control-channel socket allowance must not open any path
+  // for telemetry: both contracts run with it armed.
+  childEnvironment.SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR = controlChannelDir;
 
   const escapedPreload = denyNetworkPreload
     .replaceAll("\\", "\\\\")
@@ -78,12 +82,14 @@ it("blocks enabled telemetry and fails unacknowledged captures in lifecycle", ()
   const markerRoot = mkdtempSync(join(tmpdir(), "telemetry-guard-regression-"));
   const positiveMarker = join(markerRoot, "positive.json");
   const negativeMarker = join(markerRoot, "negative.json");
+  const controlChannelDir = join(markerRoot, "control-channel");
 
   try {
     const positive = runConsumer(
       positiveConsumer,
       "PI_TELEMETRY_GUARD_POSITIVE_MARKER",
       positiveMarker,
+      controlChannelDir,
     );
     expect(positive.error).toBeUndefined();
     expect(positive.status).toBe(0);
@@ -96,6 +102,7 @@ it("blocks enabled telemetry and fails unacknowledged captures in lifecycle", ()
       negativeConsumer,
       "PI_TELEMETRY_GUARD_NEGATIVE_MARKER",
       negativeMarker,
+      controlChannelDir,
     );
     expect(negative.error).toBeUndefined();
     expect(negative.status).not.toBeNull();

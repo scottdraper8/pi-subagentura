@@ -8,6 +8,8 @@
   "include": [
     "src/identifier-types.ts",
     "src/usage.ts",
+    "src/control-channel-protocol.ts",
+    "src/control-channel-paths.ts",
     "types/workflow.d.ts",
     "tests/workflow-types.test-d.ts",
     "typechecks/core.test-d.ts"

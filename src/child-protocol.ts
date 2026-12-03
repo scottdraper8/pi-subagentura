@@ -47,6 +47,29 @@ interface ActiveTurn {
 
 let latestAgentMessages: unknown[] = [];
 
+/** What a child lifecycle hook just appended to `events.ndjson`. */
+export type ArtifactAppendKind = "turn_started" | "activity" | "completion";
+
+export interface ChildProtocolHooks {
+  /**
+   * Called after an append returns, so the bytes are already in the artifact.
+   * Also called after every `agent_settled`, even when nothing was appended.
+   */
+  readonly onArtifactAppended?: (kind: ArtifactAppendKind) => void;
+}
+
+function notifyAppended(
+  hooks: ChildProtocolHooks,
+  kind: ArtifactAppendKind,
+): void {
+  try {
+    hooks.onArtifactAppended?.(kind);
+  } catch {
+    // A notification is only a latency hint; the artifact stays authoritative.
+    debugLog("warn", "child_artifact_append_hook_failed", { kind });
+  }
+}
+
 function getArtifact(ownership: ChildArtifactOwnership) {
   if (!isCurrentChildArtifactOwnership(ownership)) {
     throw new Error(
@@ -280,6 +303,7 @@ function appendActivity(
   art: ReturnType<typeof getArtifact>,
   phase: "start" | "end",
   event: { toolName?: string; toolCallId?: string; isError?: boolean },
+  hooks: ChildProtocolHooks,
 ): void {
   const active = readActiveTurn(art);
   if (!active) return;
@@ -302,6 +326,7 @@ function appendActivity(
         : event.toolName,
   };
   appendEvent(art, activity);
+  notifyAppended(hooks, "activity");
   if (phase === "end") {
     updateActiveToolMetadata(art, active, phase, event, timestamp);
   }
@@ -310,6 +335,7 @@ function appendActivity(
 export function registerChildProtocol(
   pi: ExtensionAPI,
   ownership: ChildArtifactOwnership,
+  hooks: ChildProtocolHooks = {},
 ): void {
   const art = getArtifact(ownership);
   let startupAgentStarted = false;
@@ -384,6 +410,7 @@ export function registerChildProtocol(
           message,
           errorMessage: message,
         });
+        notifyAppended(hooks, "completion");
       })
       .catch(() => {
         debugLog("warn", "child_startup_auth_check_failed");
@@ -411,6 +438,7 @@ export function registerChildProtocol(
       type: "turn_started",
       status: "running",
     });
+    notifyAppended(hooks, "turn_started");
     return turn;
   };
   const bindPersistedTurn = (
@@ -467,17 +495,17 @@ export function registerChildProtocol(
 
   pi.on("tool_execution_start", (event, ctx) => {
     bindPersistedTurn(ctx, Date.now());
-    appendActivity(art, "start", event);
+    appendActivity(art, "start", event, hooks);
   });
   pi.on("tool_execution_end", (event, ctx) => {
     bindPersistedTurn(ctx, Date.now());
-    appendActivity(art, "end", event);
+    appendActivity(art, "end", event, hooks);
   });
   pi.on("agent_end", (event, ctx) => {
     bindPersistedTurn(ctx, Date.now());
     latestAgentMessages = [...event.messages];
   });
-  pi.on("agent_settled", (_event, ctx) => {
+  const settleTurn = (ctx: any): void => {
     // Print mode can invalidate ctx before the deferred bind gets to run.
     cancelDeferredBind();
     const active = bindPersistedTurn(ctx, Date.now());
@@ -510,6 +538,15 @@ export function registerChildProtocol(
     if (settled?.turnId === active.turnId) {
       settled.activeTools = [];
       writeActiveTurn(settled, art);
+    }
+  };
+  pi.on("agent_settled", (_event, ctx) => {
+    try {
+      settleTurn(ctx);
+    } finally {
+      // Ring even without a new append: cli.mjs may have written the
+      // completion, and the parent skips the tick when nothing is new.
+      notifyAppended(hooks, "completion");
     }
   });
 }

@@ -17,10 +17,18 @@ import {
   updatePersistedTelemetrySession,
 } from "./artifact";
 import {
+  ARTIFACT_POLL_BELL_DEBOUNCE_MS,
   updateRunningSubagentFooter,
   clearSessionScopeUiContributions,
   pollArtifactChanges,
+  requestArtifactPoll,
 } from "./artifact-poller";
+import {
+  closeAllControlChannels,
+  closeControlChannelsForOwner,
+  maintainControlChannels,
+  setControlChannelPollRequester,
+} from "./control-channel-client";
 import { flushDeliveries } from "./delivery";
 import { debugLog, removeInProcessJob } from "./helpers";
 import { snapshotInProcessSession } from "./cancellation-snapshots";
@@ -82,6 +90,7 @@ import {
 } from "./settings";
 import { detectEnvironment, type EnvironmentSnapshot } from "./environment";
 import { assertNever } from "./assert-never";
+import { resolveDeferredFollowupResets } from "./tools/interactive";
 import {
   resolveCurrentMuxContextAsync,
   type CurrentMuxContext,
@@ -155,6 +164,34 @@ function isInMemoryWorkflowPane(state: InteractiveSubagentState): boolean {
   );
 }
 
+/**
+ * Bells only ask for the ordinary owner-scoped poll after a short trailing
+ * debounce; the poller remains the only reader of artifact bytes.
+ */
+function requestBellPoll(
+  owner: SessionOwnerToken,
+  stateIds: readonly string[],
+): void {
+  void requestArtifactPoll(owner, stateIds, {
+    delayMs: ARTIFACT_POLL_BELL_DEBOUNCE_MS,
+  }).catch((error) => logSessionError("artifact_bell_poll_failed", error));
+}
+
+setControlChannelPollRequester(requestBellPoll);
+
+/**
+ * Fire-and-forget: connection attempts never block the caller. Deferred
+ * follow-ups are checked afterwards, over the connections just maintained.
+ */
+function scheduleControlChannelMaintenance(owner: SessionOwnerToken): void {
+  void Promise.resolve()
+    .then(() => maintainControlChannels(owner))
+    .then(() => resolveDeferredFollowupResets(owner))
+    .catch((error) =>
+      logSessionError("control_channel_maintenance_failed", error),
+    );
+}
+
 function ensureInteractivePoller(globalState: any): void {
   if (globalState.__piSubagenturaInteractivePollerHandle) return;
   const handle = setInterval(() => {
@@ -163,6 +200,7 @@ function ensureInteractivePoller(globalState: any): void {
       void pollArtifactChanges(scope.pi, owner).catch((error) => {
         logSessionError("artifact_poll_failed", error);
       });
+      scheduleControlChannelMaintenance(owner);
     }
   }, 5000);
   handle.unref?.();
@@ -418,6 +456,9 @@ function cleanupScopeGeneration(
       }
     }
   }
+
+  // Removal already closed each state's channel; this covers stragglers.
+  closeControlChannelsForOwner(owner);
 
   for (const [jobId, job] of [...scope.inProcessJobs]) {
     if (job.status === "running") {
@@ -819,6 +860,9 @@ export function registerSessionHandlers(
         });
         logSessionError("orchestratorv2_wake_recovery_failed", error);
       }
+      // Rehydrate stays synchronous; reconnecting to persisted children
+      // happens after it, and the poller remains the catch-up path.
+      scheduleControlChannelMaintenance(sessionOwner(scope));
     }
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
@@ -851,6 +895,8 @@ export function registerSessionHandlers(
 
     const remainingScopes = getStartedSessionScopes();
     if (remainingScopes.length > 0) return;
+    // No owner remains, so no channel can still be wanted in this process.
+    closeAllControlChannels();
 
     const handle = globalState.__piSubagenturaInteractivePollerHandle;
     if (handle) {

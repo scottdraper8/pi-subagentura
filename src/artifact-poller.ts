@@ -32,7 +32,10 @@ import {
   getInteractivePaneLivenessDiagnosticAsync,
   type InteractiveSubagentState,
 } from "./interactive-tmux";
-import type { PaneLivenessFailureReason } from "./multiplexer-contracts";
+import type {
+  PaneLivenessDiagnostic,
+  PaneLivenessFailureReason,
+} from "./multiplexer-contracts";
 import { isOrchestratorMode, isOrchestratorV2Enabled } from "./completion-turn";
 import { shouldNotify } from "./notifications";
 import {
@@ -671,7 +674,6 @@ function reportArtifactReadIssues(
   }
 }
 
-const pollsInFlight = new Map<string, Promise<void>>();
 // ── Poller ─────────────────────────────────────────────────────────────
 
 function pollOwnerKey(owner: SessionOwnerToken | undefined): string {
@@ -759,6 +761,192 @@ function rebindTelemetryTurn(
   state.telemetryActiveTurnId = nextTurnId;
 }
 
+// ── Poll scheduling ────────────────────────────────────────────────────
+
+/** States a tick walks: every registered state, or a requested subset. */
+export type ArtifactPollScope = "all" | ReadonlySet<string>;
+
+export function mergeArtifactPollScopes(
+  current: ArtifactPollScope | undefined,
+  next: ArtifactPollScope,
+): ArtifactPollScope {
+  if (current === undefined) return next;
+  if (current === "all" || next === "all") return "all";
+  return new Set([...current, ...next]);
+}
+
+export function artifactPollScopeCovers(
+  outer: ArtifactPollScope,
+  inner: ArtifactPollScope,
+): boolean {
+  if (outer === "all") return true;
+  if (inner === "all") return false;
+  for (const id of inner) if (!outer.has(id)) return false;
+  return true;
+}
+
+export interface ArtifactPollRequestOptions {
+  /** Trailing debounce before an idle scheduler starts the tick. */
+  readonly delayMs?: number;
+  /**
+   * Satisfied by an in-flight tick whose scope already covers this request.
+   * Only the interval uses it: its next pass is five seconds away, whereas a
+   * bell must observe bytes appended after the in-flight tick read the log.
+   */
+  readonly joinInFlight?: boolean;
+}
+
+export interface ArtifactPollSchedulerHooks {
+  run(scope: ArtifactPollScope): Promise<void>;
+  setTimer(callback: () => void, delayMs: number): unknown;
+  clearTimer(handle: unknown): void;
+  /** Called when the scheduler has neither a running nor a queued tick. */
+  onIdle?(): void;
+}
+
+interface QueuedPoll {
+  scope: ArtifactPollScope;
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+  timer?: unknown;
+}
+
+/**
+ * Serializes one owner's ticks. Requests merge into one queued tick whose
+ * scope is the union of every request; a request that arrives while a tick
+ * runs sets the rerun flag by queueing, so the trailing tick starts as soon as
+ * the running one settles. Each returned promise settles with the first tick
+ * that started after the request and covers its scope.
+ */
+export class ArtifactPollScheduler {
+  readonly #hooks: ArtifactPollSchedulerHooks;
+  #running: { scope: ArtifactPollScope; promise: Promise<void> } | undefined;
+  #queued: QueuedPoll | undefined;
+
+  constructor(hooks: ArtifactPollSchedulerHooks) {
+    this.#hooks = hooks;
+  }
+
+  get running(): ArtifactPollScope | undefined {
+    return this.#running?.scope;
+  }
+
+  get queued(): ArtifactPollScope | undefined {
+    return this.#queued?.scope;
+  }
+
+  request(
+    scope: ArtifactPollScope,
+    options: ArtifactPollRequestOptions = {},
+  ): Promise<void> {
+    const running = this.#running;
+    if (
+      options.joinInFlight &&
+      running &&
+      !this.#queued &&
+      artifactPollScopeCovers(running.scope, scope)
+    ) {
+      return running.promise;
+    }
+    const queued = this.#queue(scope);
+    if (!running) this.#schedule(queued, options.delayMs ?? 0);
+    return queued.promise;
+  }
+
+  #queue(scope: ArtifactPollScope): QueuedPoll {
+    if (this.#queued) {
+      this.#queued.scope = mergeArtifactPollScopes(this.#queued.scope, scope);
+      return this.#queued;
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.#queued = { scope, promise, resolve, reject };
+    return this.#queued;
+  }
+
+  #schedule(queued: QueuedPoll, delayMs: number): void {
+    if (delayMs <= 0) {
+      this.#start();
+      return;
+    }
+    // Trailing, not sliding: later requests join without postponing the tick.
+    queued.timer ??= this.#hooks.setTimer(() => this.#start(), delayMs);
+  }
+
+  #start(): void {
+    const queued = this.#queued;
+    if (!queued || this.#running) return;
+    this.#queued = undefined;
+    if (queued.timer !== undefined) this.#hooks.clearTimer(queued.timer);
+    const settled = Promise.withResolvers<void>();
+    this.#running = { scope: queued.scope, promise: settled.promise };
+    settled.promise.then(queued.resolve, queued.reject);
+    let started: Promise<void>;
+    try {
+      // Start synchronously, as a direct call would, so callers observe the
+      // tick's first probe before their next await.
+      started = this.#hooks.run(queued.scope);
+    } catch (error) {
+      started = Promise.reject(error);
+    }
+    started.then(
+      () => this.#finish(() => settled.resolve()),
+      (error: unknown) => this.#finish(() => settled.reject(error)),
+    );
+  }
+
+  #finish(settle: () => void): void {
+    this.#running = undefined;
+    settle();
+    if (this.#queued) this.#start();
+    else this.#hooks.onIdle?.();
+  }
+}
+
+const pollSchedulers = new Map<string, ArtifactPollScheduler>();
+/** Bells debounce for this long, then run one targeted trailing tick. */
+export const ARTIFACT_POLL_BELL_DEBOUNCE_MS = 100;
+
+function pollSchedulerFor(owner: SessionOwnerToken): ArtifactPollScheduler {
+  const key = pollOwnerKey(owner);
+  let scheduler = pollSchedulers.get(key);
+  if (!scheduler) {
+    const created = new ArtifactPollScheduler({
+      run: (scope) => runPollArtifactChanges(owner, scope),
+      setTimer: (callback, delayMs) => {
+        const handle = setTimeout(callback, delayMs);
+        handle.unref?.();
+        return handle;
+      },
+      clearTimer: (handle) =>
+        clearTimeout(handle as ReturnType<typeof setTimeout>),
+      onIdle: () => {
+        if (pollSchedulers.get(key) === created) pollSchedulers.delete(key);
+      },
+    });
+    scheduler = created;
+    pollSchedulers.set(key, scheduler);
+  }
+  return scheduler;
+}
+
+/**
+ * Ask for an owner-scoped tick over `stateIds`, or every state with "all".
+ * The tick is the ordinary poll: it reads from each persisted cursor and never
+ * trusts a caller's notion of file size. Targeted ticks reuse each state's
+ * last pane-liveness diagnostic instead of probing the multiplexer again.
+ */
+export function requestArtifactPoll(
+  owner: SessionOwnerToken,
+  stateIds: "all" | Iterable<string>,
+  options: ArtifactPollRequestOptions = {},
+): Promise<void> {
+  const scope: ArtifactPollScope =
+    stateIds === "all" ? "all" : new Set(stateIds);
+  if (scope !== "all" && scope.size === 0) return Promise.resolve();
+  return pollSchedulerFor(owner).request(scope, options);
+}
+
 /**
  * Poll a live session scope's interactive artifact streams. Process protocol-v2
  * events in physical byte order and persist deterministic completion intents
@@ -768,18 +956,42 @@ export function pollArtifactChanges(
   _pi: ExtensionAPI,
   owner?: SessionOwnerToken,
 ): Promise<void> {
-  const key = pollOwnerKey(owner);
-  const inFlight = pollsInFlight.get(key);
-  if (inFlight) return inFlight;
-  const poll = runPollArtifactChanges(owner);
-  pollsInFlight.set(key, poll);
-  return poll.finally(() => {
-    if (pollsInFlight.get(key) === poll) pollsInFlight.delete(key);
-  });
+  if (!owner) return Promise.resolve();
+  // The interval always asks for every state, so a bell-narrowed tick can
+  // never starve a state of its regular pass.
+  return requestArtifactPoll(owner, "all", { joinInFlight: true });
+}
+
+/**
+ * Last pane-liveness diagnostic observed by a full tick. Targeted ticks read
+ * it instead of probing, so bell load never multiplies multiplexer probes.
+ */
+const lastLivenessByState = new WeakMap<
+  InteractiveSubagentState,
+  PaneLivenessDiagnostic
+>();
+
+async function probeLiveness(
+  state: InteractiveSubagentState,
+): Promise<PaneLivenessDiagnostic> {
+  try {
+    const diagnostic = await getInteractivePaneLivenessDiagnosticAsync(state);
+    lastLivenessByState.set(state, diagnostic);
+    return diagnostic;
+  } catch (err) {
+    // A failed probe must not leave an older "alive" for targeted ticks.
+    lastLivenessByState.delete(state);
+    debugLog("error", "poller_liveness_error", {
+      stateId: state.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { liveness: "unknown" };
+  }
 }
 
 async function runPollArtifactChanges(
-  owner?: SessionOwnerToken,
+  owner: SessionOwnerToken | undefined,
+  scope: ArtifactPollScope = "all",
 ): Promise<void> {
   // Top-level defensive try/catch: the poller runs from a setInterval, so any uncaught throw here
   // would crash the parent pi process. Better to swallow and let the next tick (with a refreshed
@@ -789,22 +1001,19 @@ async function runPollArtifactChanges(
     if (!ownerContext) return;
     const interactivePi = ownerContext.pi;
     const stateMap = ownerContext.interactiveStates;
-    const states = [...stateMap.values()];
+    const states = [...stateMap.values()].filter(
+      (state) => scope === "all" || scope.has(state.id),
+    );
     const liveness = await Promise.all(
-      states.map(async (state) => {
-        try {
-          return [
+      states.map(
+        async (state) =>
+          [
             state,
-            await getInteractivePaneLivenessDiagnosticAsync(state),
-          ] as const;
-        } catch (err) {
-          debugLog("error", "poller_liveness_error", {
-            stateId: state.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return [state, { liveness: "unknown" as const }] as const;
-        }
-      }),
+            scope === "all"
+              ? await probeLiveness(state)
+              : lastLivenessByState.get(state),
+          ] as const,
+      ),
     );
     if (owner) {
       const liveOwnerContext = resolveLiveSessionScope(owner);
@@ -819,9 +1028,13 @@ async function runPollArtifactChanges(
     const persistedStates: InteractiveSubagentState[] = [];
     for (const [state, livenessDiagnostic] of liveness) {
       if (stateMap.get(state.id) !== state) continue;
-      const paneLiveness = livenessDiagnostic.liveness;
-      if (paneLiveness === "unknown") {
-        logMuxProbeUnknown(state, livenessDiagnostic.failureReason);
+      // A targeted tick before any full tick has no diagnostic; it still
+      // drains the log but leaves status to the next full tick.
+      const paneLiveness = livenessDiagnostic?.liveness;
+      if (scope !== "all") {
+        /* reused diagnostic: the full tick that produced it already reported */
+      } else if (paneLiveness === "unknown") {
+        logMuxProbeUnknown(state, livenessDiagnostic?.failureReason);
       } else {
         clearRuntimeFailureEpisodeForState(state, "mux_probe");
       }
@@ -1082,10 +1295,13 @@ async function runPollArtifactChanges(
       }
       if (!queueBlocked) nextCursor = batch.endOffset;
       state.eventByteCursor = nextCursor;
-      const next = deriveInteractiveSubagentStatusFromLifecycle(
-        lifecycle,
-        paneLiveness,
-      );
+      const next =
+        paneLiveness === undefined
+          ? state.status
+          : deriveInteractiveSubagentStatusFromLifecycle(
+              lifecycle,
+              paneLiveness,
+            );
       if (next !== state.status) state.status = next;
       if (next === "exited") {
         if (lifecycle.processExitCode !== undefined) {

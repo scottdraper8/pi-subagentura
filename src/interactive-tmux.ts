@@ -114,7 +114,18 @@ import {
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
   writeChildArtifactBootstrap,
 } from "./child-artifact-ownership";
-import { TELEMETRY_ENV } from "./settings";
+import { isControlChannelEnabled, TELEMETRY_ENV } from "./settings";
+import {
+  closeControlChannel,
+  controlChannelKeyDirectory,
+} from "./control-channel-client";
+import {
+  controlChannelPlatform,
+  removeChannelKey,
+  writeChannelKey,
+} from "./control-channel-paths";
+import { newChannelKey } from "./control-channel-protocol";
+import { debugLog } from "./helpers";
 import {
   captureTelemetry,
   sanitizeTelemetryModel,
@@ -357,6 +368,12 @@ export function registerInteractiveSubagentState(
 export function removeInteractiveSubagentState(
   state: InteractiveSubagentState,
 ): boolean {
+  // The channel is keyed by this exact object; a replaced or removed state
+  // never keeps a connection, and a reloaded owner reconnects on its own.
+  // The parent's key stays: scope cleanup removes states whose children
+  // survive a reload, and the next owner needs the key to reconnect. The
+  // cancellation paths remove it, and artifact TTL cleanup removes the rest.
+  closeControlChannel(state);
   const owner = state.sessionOwner;
   if (!owner) return false;
   const scope = findSessionScope(owner.id);
@@ -611,6 +628,80 @@ export function captureInteractiveSubagentCreatedTelemetry(
     completion_policy: state.telemetryCompletionPolicy ?? "each",
     spawn_duration_ms: Date.now() - pending.spawnStartedAt,
   });
+}
+
+/** The parent's half of a launch's channel credential. */
+export interface IssuedControlChannelKey {
+  /** For the one-use bootstrap only; the launch wipes it after use. */
+  readonly key: Buffer;
+  /** Removes the parent's durable copy after a failed spawn. */
+  remove(): void;
+}
+
+/** Test seams; production launches pass none. */
+export interface ControlChannelKeyIssueOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly uid?: number | undefined;
+}
+
+/**
+ * Issues a per-child channel key when the setting and kill switches allow it
+ * on a supported platform. The parent keeps its copy in the parent-private
+ * key directory; the child receives the other copy only through the one-use
+ * bootstrap, never through env, argv, or the launch script. Any failure
+ * issues no key, so the child runs without a channel.
+ */
+export function issueControlChannelKey(
+  scope: SessionScope,
+  artifactDir: string,
+  options: ControlChannelKeyIssueOptions = {},
+): IssuedControlChannelKey | undefined {
+  if (!isControlChannelEnabled(scope.pi, { cwd: scope.cwd })) return undefined;
+  const platform = controlChannelPlatform(
+    options.platform ?? process.platform,
+    "uid" in options ? options.uid : process.getuid?.(),
+  );
+  if (!platform.supported) return undefined;
+  const keyDir = controlChannelKeyDirectory(artifactDir);
+  if (keyDir === undefined) return undefined;
+  const { uid } = platform;
+  const key = newChannelKey();
+  try {
+    writeChannelKey(keyDir, artifactDir, key, uid);
+  } catch (error) {
+    key.fill(0);
+    debugLog("warn", "control_channel_key_issue_failed", {
+      code: errorCode(error),
+    });
+    return undefined;
+  }
+  return {
+    key,
+    remove() {
+      try {
+        removeChannelKey(keyDir, artifactDir, uid);
+      } catch {
+        /* best effort — TTL cleanup removes a leftover key */
+      }
+    },
+  };
+}
+
+/** Best effort: a cancelled child is never addressed over the channel again. */
+function removeControlChannelKeyFor(state: InteractiveSubagentState): void {
+  try {
+    const keyDir = controlChannelKeyDirectory(state.artifactDir);
+    const uid = process.getuid?.();
+    if (keyDir === undefined || uid === undefined) return;
+    removeChannelKey(keyDir, state.artifactDir, uid);
+  } catch {
+    /* Cancellation never fails on this; TTL cleanup removes a leftover key. */
+  }
+}
+
+function errorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" ? code : "unknown";
 }
 
 export async function launchInteractiveSubagent(params: {
@@ -1042,6 +1133,7 @@ export async function launchInteractiveSubagent(params: {
   let lineageManifestPath: string | undefined;
   let lineageBootstrapPath: string | undefined;
   let childArtifactBootstrapPath: string | undefined;
+  let issuedChannelKey: IssuedControlChannelKey | undefined;
   // Persist as soon as the pane is addressable. A crash after this point is
   // recoverable on reload. If persistence itself fails, abort and kill the
   // pane; otherwise the child would be invisible to rehydrate after a restart.
@@ -1159,6 +1251,7 @@ export async function launchInteractiveSubagent(params: {
         /* best effort — the pane kill below is the important cleanup */
       }
     }
+    issuedChannelKey?.remove();
     try {
       mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
     } catch {
@@ -1201,12 +1294,21 @@ export async function launchInteractiveSubagent(params: {
       throw err;
     }
   }
+  // The channel is optional: when disabled or unavailable the child gets no
+  // key, opens no endpoint, and runs exactly as before.
+  issuedChannelKey = issueControlChannelKey(liveScope, paths.artifactDir);
   try {
-    childArtifactBootstrapPath = writeChildArtifactBootstrap(paths.artifactDir);
+    childArtifactBootstrapPath = writeChildArtifactBootstrap(
+      paths.artifactDir,
+      issuedChannelKey ? { channelKey: issuedChannelKey.key } : {},
+    );
   } catch (err) {
     reportSpawnFailure("state_persistence", mux.name, "artifact_write");
     cleanupFailedSpawn();
     throw err;
+  } finally {
+    // The bootstrap and the parent key file hold the only copies.
+    issuedChannelKey?.key.fill(0);
   }
   try {
     writeLaunchScript(paths.launchScriptFile, command, paths.artifactDir, {
@@ -1347,6 +1449,14 @@ export async function launchInteractiveSubagent(params: {
         /* best effort */
       }
     }
+    if (childArtifactBootstrapPath) {
+      try {
+        rmSync(childArtifactBootstrapPath, { force: true });
+      } catch {
+        /* best effort — the pane kill below is the important cleanup */
+      }
+    }
+    issuedChannelKey?.remove();
     try {
       mux.killPane(paneId, muxSession, ...muxServerArgs(muxServer));
     } catch {
@@ -1691,6 +1801,8 @@ function cancelInteractivePane(
     appendCancellation(state, context);
   } finally {
     state.status = "cancelled";
+    closeControlChannel(state);
+    removeControlChannelKeyFor(state);
     // Keep the durable intent before teardown on best-effort backends.
     if (!mux.confirmsPaneStop) stop();
   }
@@ -1807,6 +1919,8 @@ export function cancelInteractiveSubagentByState(
   try {
     appendCancellation(state, context);
   } finally {
+    closeControlChannel(state);
+    removeControlChannelKeyFor(state);
     // Teardown must outlive artifact failures during destructive transitions.
     const mux = getMuxForState(state);
     if (

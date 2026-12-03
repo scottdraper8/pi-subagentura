@@ -11,14 +11,16 @@ import {
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   acquireRuntimeChildArtifactOwnership,
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
+  childChannelKeyFor,
   isCurrentChildArtifactOwnership,
   resetRuntimeChildArtifactOwnershipForTests,
   writeChildArtifactBootstrap,
 } from "../src/child-artifact-ownership";
+import { newChannelKey } from "../src/control-channel-protocol";
 import { retireLineageBootstraps } from "../src/spawn-tree-context";
 import { importFresh } from "./test-utils";
 
@@ -272,4 +274,88 @@ it("validates the same process-owned object after Pi loads a different copy", as
   expect(projectCopy.isCurrentChildArtifactOwnership({ ...ownership })).toBe(
     false,
   );
+});
+
+describe("control channel key in the bootstrap envelope", () => {
+  function claim(artifactDir: string, bootstrap: string) {
+    process.env.ARTIFACT_DIR = artifactDir;
+    process.env[CHILD_ARTIFACT_BOOTSTRAP_ENV] = bootstrap;
+    const ownership = acquireRuntimeChildArtifactOwnership();
+    if (!ownership) throw new Error("ownership was not acquired");
+    return ownership;
+  }
+
+  it("keeps the schema-1 envelope unchanged when no key is issued", () => {
+    const artifactDir = join(root, "keyless-child");
+    const bootstrap = writeChildArtifactBootstrap(artifactDir);
+
+    expect(JSON.parse(readFileSync(bootstrap, "utf8"))).toEqual({
+      schemaVersion: 1,
+      artifactDir: resolve(artifactDir),
+    });
+    expect(childChannelKeyFor(claim(artifactDir, bootstrap))).toBeUndefined();
+  });
+
+  it("stores the claimed key for the authoritative ownership only", () => {
+    const artifactDir = join(root, "keyed-child");
+    const key = newChannelKey();
+    const bootstrap = writeChildArtifactBootstrap(artifactDir, {
+      channelKey: key,
+    });
+    expect(JSON.parse(readFileSync(bootstrap, "utf8"))).toEqual({
+      schemaVersion: 1,
+      artifactDir: resolve(artifactDir),
+      channelKey: key.toString("base64url"),
+    });
+
+    const ownership = claim(artifactDir, bootstrap);
+
+    expect(existsSync(bootstrap)).toBe(false);
+    expect(childChannelKeyFor(ownership)).toEqual(key);
+    // Callers get a copy; the process-wide key cannot be overwritten.
+    childChannelKeyFor(ownership)?.fill(0);
+    expect(childChannelKeyFor(ownership)).toEqual(key);
+    expect(childChannelKeyFor({ ...ownership })).toBeUndefined();
+    expect(JSON.stringify(ownership)).not.toContain(key.toString("base64url"));
+    resetRuntimeChildArtifactOwnershipForTests();
+    expect(childChannelKeyFor(ownership)).toBeUndefined();
+  });
+
+  it("starts without a key when the envelope key is malformed", () => {
+    const artifactDir = join(root, "bad-key-child");
+    const bootstrap = writeChildArtifactBootstrap(artifactDir);
+    const envelope = JSON.parse(readFileSync(bootstrap, "utf8"));
+    writeFileSync(
+      bootstrap,
+      JSON.stringify({ ...envelope, channelKey: "not-a-key" }),
+      { mode: 0o600 },
+    );
+
+    const ownership = claim(artifactDir, bootstrap);
+
+    expect(isCurrentChildArtifactOwnership(ownership)).toBe(true);
+    expect(childChannelKeyFor(ownership)).toBeUndefined();
+  });
+
+  it("rejects keys that are not 32 bytes before writing a bootstrap", () => {
+    expect(() =>
+      writeChildArtifactBootstrap(join(root, "short-key-child"), {
+        channelKey: Buffer.alloc(16),
+      }),
+    ).toThrow(/32 bytes/);
+  });
+
+  it("shares the claimed key with another package copy", async () => {
+    const artifactDir = join(root, "copied-child");
+    const key = newChannelKey();
+    const ownership = claim(
+      artifactDir,
+      writeChildArtifactBootstrap(artifactDir, { channelKey: key }),
+    );
+    const projectCopy = await importFresh<
+      typeof import("../src/child-artifact-ownership")
+    >("../src/child-artifact-ownership");
+
+    expect(projectCopy.childChannelKeyFor(ownership)).toEqual(key);
+  });
 });

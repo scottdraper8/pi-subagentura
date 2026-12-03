@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const path = require("node:path");
 
 const logPath = process.env.SUBAGENTURA_E2E_NETWORK_LOG;
 
@@ -197,12 +198,46 @@ function allowCmuxSocket(moduleName, args) {
   );
 }
 
+/** Matches SOCKET_NAME_PATTERN in src/control-channel-paths.ts. */
+const CONTROL_CHANNEL_SOCKET_NAME = /^[a-f0-9]{12}-[a-f0-9]{16}\.sock$/;
+
+/**
+ * Interactive children always use the control channel's filesystem Unix
+ * sockets, so this allowance is not opt-in. It admits only a generated socket
+ * name directly inside the runtime directory the test injected through
+ * SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR. TCP, loopback, other paths, and every
+ * other module stay denied and logged.
+ */
+function allowControlChannelSocket(moduleName, args) {
+  const runtimeDir = process.env.SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR;
+  if (
+    typeof runtimeDir !== "string" ||
+    !path.isAbsolute(runtimeDir) ||
+    !moduleName.startsWith("node:net")
+  ) {
+    return false;
+  }
+  const normalizedArgs = Array.isArray(args[0]) ? args[0] : args;
+  const options = normalizeNetOptions(normalizedArgs);
+  if (typeof options.path !== "string" || !path.isAbsolute(options.path)) {
+    return false;
+  }
+  const target = path.resolve(options.path);
+  return (
+    path.dirname(target) === path.resolve(runtimeDir) &&
+    CONTROL_CHANNEL_SOCKET_NAME.test(path.basename(target))
+  );
+}
+
 function patchMethods(target, moduleName, names) {
   for (const name of names) {
     if (typeof target?.[name] !== "function") continue;
     const original = target[name];
     target[name] = function (...args) {
-      if (allowCmuxSocket(moduleName, args)) {
+      if (
+        allowCmuxSocket(moduleName, args) ||
+        allowControlChannelSocket(moduleName, args)
+      ) {
         return original.apply(this, args);
       }
       return deny(`${moduleName}.${name}`, args);

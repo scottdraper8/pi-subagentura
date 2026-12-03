@@ -77,6 +77,9 @@ function runningState(
     name: "Test",
     paneId: "%99",
     status: "running",
+    // Outside the `<session>/artifacts/<id>` layout, so no channel key exists
+    // and delivery falls back to the mocked send-keys helper.
+    artifactDir: "/nonexistent/subagent-send-message/abc12345def67890",
     ...overrides,
   } as InteractiveSubagentState;
 }
@@ -523,5 +526,44 @@ describe("send_interactive_subagent_message", () => {
     });
     expect(result.content[0].text).toContain("Failed to send message");
     expect(result.content[0].text).toContain("can't find pane: %99");
+  });
+
+  it("asks for ifTurnId instead of aborting a turn the parent never observed", async () => {
+    registerState(api.sessionScope);
+
+    const toolDef = getToolDef(api, "send_interactive_subagent_message");
+    const result = await toolDef.execute("call-6", {
+      id: "abc12345def67890",
+      abort: true,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({
+      id: "abc12345def67890",
+      status: "turn_required",
+    });
+    expect(result.content[0].text).toContain("live.session.activeTurnId");
+    expect(mockSendCommandToPane).not.toHaveBeenCalled();
+  });
+
+  it("documents and refuses an abort of a running workflow-owned child", async () => {
+    registerState(api.sessionScope, {
+      completionOwner: "workflow",
+      workflowId: "wf-1",
+      activeTurnId: "turn-1",
+    });
+
+    const toolDef = getToolDef(api, "send_interactive_subagent_message");
+    const result = await toolDef.execute("call-7", {
+      id: "abc12345def67890",
+      abort: true,
+    });
+
+    expect(toolDef.description).toContain(
+      "A workflow-owned child cannot\nbe aborted while it runs",
+    );
+    expect(result.isError).toBe(true);
+    expect(result.details.status).toBe("workflow_owned");
+    expect(mockSendCommandToPane).not.toHaveBeenCalled();
   });
 });

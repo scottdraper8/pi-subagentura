@@ -95,6 +95,12 @@ The guards are **Node-level**, and this is a deliberate, documented limit:
 
 - `fixtures/deny-network.cjs` is preloaded via `NODE_OPTIONS` and denies `fetch`,
   `WebSocket`, `http`/`https`/`http2`, `net`, `tls`, `dgram` and `dns`.
+- The one exception for interactive children is the control channel. The
+  harness points `XDG_RUNTIME_DIR` at a short temporary directory and names
+  `<that directory>/pi-subagentura` in `SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR`.
+  The guard then admits `node:net` connections to a generated channel socket
+  name directly inside that directory, and still denies TCP, loopback, other
+  paths, and every other module.
 - It appends an `armed` record on load. `assertNoNetwork()` **requires** that
   record from every process that ran the scripted provider before asserting zero
   denials — an empty log otherwise cannot be distinguished from a preload that

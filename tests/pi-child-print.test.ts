@@ -16,6 +16,9 @@ const fixtures = join(repo, "tests/terminal-e2e/fixtures");
 
 it("exits cleanly after a fast print-mode child records its persisted turn", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-child-print-"));
+  // Short enough for the socket path budget; the guard admits channel
+  // sockets only inside this injected runtime directory.
+  const runtimeRoot = mkdtempSync("/tmp/pisa-e2e-");
   try {
     const art = artifactPath(root, "child");
     const bootstrap = writeChildArtifactBootstrap(art.dir);
@@ -57,6 +60,11 @@ it("exits cleanly after a fast print-mode child records its persisted turn", () 
           DO_NOT_TRACK: "1",
           SUBAGENTURA_E2E_API_KEY: "subagentura-e2e-test-key",
           SUBAGENTURA_E2E_NETWORK_LOG: networkLog,
+          XDG_RUNTIME_DIR: runtimeRoot,
+          SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR: join(
+            runtimeRoot,
+            "pi-subagentura",
+          ),
           ARTIFACT_DIR: art.dir,
           PI_SUBAGENTURA_CHILD: "1",
           [CHILD_ARTIFACT_BOOTSTRAP_ENV]: bootstrap,
@@ -92,5 +100,6 @@ it("exits cleanly after a fast print-mode child records its persisted turn", () 
     ).toEqual(["armed"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(runtimeRoot, { recursive: true, force: true });
   }
 }, 20_000);

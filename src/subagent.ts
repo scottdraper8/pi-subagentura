@@ -51,6 +51,10 @@ import {
   type ChildArtifactOwnership,
 } from "./child-artifact-ownership";
 import { registerChildProtocol } from "./child-protocol";
+import {
+  registerChildControlEndpoint,
+  ringChildControlBell,
+} from "./control-channel-endpoint";
 import { registerCancelAllFlows } from "./cancel-all-flows-registration";
 import { renderSubagentNotify } from "./rendering";
 import { registerInteractiveSupervisor } from "./interactive-supervisor-registration";
@@ -215,6 +219,25 @@ could not be obtained; do not fall back to prompt-only routing or another classi
 On cancellation, stop routing that request.
 `.trim();
 
+/**
+ * The channel is an optimization: any failure leaves multiplexer input and
+ * artifact polling in charge, with only a debug log.
+ */
+function startChildControlEndpoint(
+  pi: ExtensionAPI,
+  ownership: ChildArtifactOwnership,
+  sessionScope: ReturnType<typeof registerSessionHandlers>,
+): void {
+  try {
+    void registerChildControlEndpoint(pi, ownership, sessionScope).catch(() => {
+      debugLog("warn", "control_channel_listen_failed", { reason: "error" });
+    });
+  } catch {
+    // Registration must never stop the child from starting.
+    debugLog("warn", "control_channel_listen_failed", { reason: "error" });
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   const environment = detectEnvironment();
   const inheritedChildMarker = process.env.PI_SUBAGENTURA_CHILD === "1";
@@ -304,7 +327,10 @@ export default function (pi: ExtensionAPI) {
     };
   });
   if (childArtifactOwnership) {
-    registerChildProtocol(pi, childArtifactOwnership);
+    const ownership = childArtifactOwnership;
+    registerChildProtocol(pi, ownership, {
+      onArtifactAppended: (kind) => ringChildControlBell(ownership, kind),
+    });
     pi.registerMessageRenderer("subagent-notify", renderSubagentNotify);
     const sessionScope = registerSessionHandlers(
       pi,
@@ -313,6 +339,7 @@ export default function (pi: ExtensionAPI) {
       undefined,
       environment,
     );
+    startChildControlEndpoint(pi, ownership, sessionScope);
     registerInteractiveSubagentTools(pi, sessionScope, true);
     registerSubagentArtifactsCleanupTool(pi, sessionScope);
     registerSubagentModelListTool(pi);

@@ -7,10 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add an authenticated control channel between the parent and each
+  interactive child. The child hosts a Unix socket in a private runtime
+  directory, and both sides prove a per-child key before any command. The
+  child's copy of the key travels only in its one-use artifact ownership
+  bootstrap. The channel works with every multiplexer backend.
+- Add `mode` (`auto`, `steer`, or `follow_up`) and `abort` with `ifTurnId` to
+  `send_interactive_subagent_message`. `follow_up` and `abort` need the
+  control channel and return `channel_required` without one. Results now
+  include `delivery`, `commandKey`, and the `deferred`, `unconfirmed`,
+  `rejected`, `channel_required`, and `turn_required` statuses.
+- Add an advisory `live` object to `get_interactive_subagent_status` with the
+  channel connection, the child's session state, and the outcome of recent
+  channel commands.
+- Add the `control-channel` setting (project-local, then global, default
+  `"true"`), the `--no-subagentura-control-channel` flag, and the
+  `PI_SUBAGENTURA_CONTROL_CHANNEL` kill switch.
+
 ### Changed
 
 - Report the failed `ps` stage, rejection reason, and elapsed inspection time
   when mux discovery cannot verify process ancestry on macOS or Linux.
+- Deliver follow-ups through the control channel by default. The child's Pi
+  receives them as user messages, so drafts in the child's editor are not
+  disturbed and a leading `/` or `!` is literal. Children without a channel
+  still receive typed input, and the parent types only when the channel wrote
+  nothing. Disabling the channel restores typed delivery and the status
+  tool's output; the new send parameters, result fields, and statuses and the
+  telemetry `transport` dimension apply either way.
+- Report a channel send whose outcome is unknown as `unconfirmed` instead of
+  retrying or typing it. This is the one channel failure the parent model
+  sees; check status instead of resending.
+- Poll a child's artifacts shortly after the child signals new events over the
+  control channel. Artifacts remain the source of truth, and the five-second
+  poll continues as the fallback.
+- Use telemetry schema v11, which adds `transport` (`channel` or `mux`) to
+  `interactive_message_sent`.
 
 ## [4.5.0] - 2026-11-30
 

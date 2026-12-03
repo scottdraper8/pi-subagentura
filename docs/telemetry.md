@@ -14,6 +14,10 @@ some schema-v8 builds emitted the new label before the version bump.
 Schema v10 adds cmux to `mux`, `requested_mux`, and `parent_mux`. Earlier
 events cannot distinguish cmux from unknown or unsupported backends; the
 `parent_mux` label remains a marker observation and never selects a target.
+Schema v11 adds the closed `transport` dimension (`channel` or `mux`) to
+`interactive_message_sent`; a value outside that set is sanitized to
+`unknown`. Earlier events carry no transport: every one of them was typed
+into the child's pane.
 
 ## Measurement contract
 
@@ -30,6 +34,7 @@ events cannot distinguish cmux from unknown or unsupported backends; the
 | `runtime_failure`, `failure_kind=mux_probe` | One sustained workflow-waiter pane episode               | A waiter blocked after liveness grace; not a task count, confirmed process death, or backend-outage count |
 | `completion_delivered`                      | Manifest/notification dispatch batch                     | `count` is the bounded number of included completion records                                              |
 | `result_read`                               | Result read                                              | Not the same unit as dispatch batches or completion records                                               |
+| `interactive_message_sent`                  | Parent follow-up delivered or queued, once per tool call | `transport` names the path; unconfirmed channel sends, refusals, and aborts are not counted               |
 
 Do not add these units together. A workflow tool call can request several child
 launches, and schema retries can request further child work. Rejected pre-start

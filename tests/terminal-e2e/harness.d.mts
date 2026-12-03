@@ -20,6 +20,7 @@ export class TerminalHarness {
   constructor(options?: TerminalHarnessOptions);
   scenario: string;
   readonly root: string;
+  readonly runtimeRoot: string;
   readonly session: string;
   readonly socket: string;
   readonly workspace: string;

@@ -1,6 +1,6 @@
 ---
 name: pi-subagentura-debug
-description: Diagnose pi-subagentura sub-agent launches, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination.
+description: Diagnose pi-subagentura sub-agent launches, tool calls, working-directory and multiplexer problems, and artifact delivery. Use when a tool call fails, an interactive child fails before or after pane creation, `.pi/subagentura-state.json` cannot be read or mutated, an unsupported interactive state schema or persistence errors are reported, or completion/artifacts are missing, including suspected nested-Pi artifact-identity contamination, or when follow-ups are typed into the pane, deferred, unconfirmed, or refused because the control channel is unavailable.
 level: beginner
 ---
 
@@ -144,6 +144,73 @@ returned error/result instead.
 ## Completion or output appears missing
 
 For interactive children, inspect status and artifacts before retrying. A dead pane can still have useful artifact state. Distinguish a child that has not completed from one whose completion was recorded but whose delivery has not been consumed. Follow the tool's returned status and artifact references; do not infer completion from pane disappearance alone.
+
+## Control channel problems
+
+Interactive follow-ups, aborts, and the status tool's `live` object use a
+per-child control channel. Artifacts and pane liveness stay authoritative, so
+a channel problem never means a child is dead or a completion is lost. Use
+this section when follow-ups are typed into the pane unexpectedly, when
+`follow_up` or `abort` returns `channel_required`, or when a send returns
+`deferred` or `unconfirmed`.
+
+1. **Do not resend.** After `deferred` or `unconfirmed`, call
+   `get_interactive_subagent_status` for the child and find
+   `details.commandKey` in `live.recentCommands`. `handed_off` means the
+   child's Pi received the message; `failed` gives the refusal `code`;
+   `pending` means it is still queued. `other_instance` means the child's
+   endpoint restarted since the send, so its outcome cannot be confirmed.
+   `unknown` means the child has no record of the key. For an `unconfirmed`
+   result with reason `error`, there is no recorded key: read the child's
+   artifact or attach to the pane instead. Recent commands are lost when the
+   parent reloads.
+2. **Check the switches.** The channel is on unless the parent ran with
+   `--no-subagentura-control-channel`, `PI_SUBAGENTURA_CONTROL_CHANNEL` is
+   `0`, `false`, `off`, or `no`, or a persisted `control-channel` setting is
+   `"false"` (project-local `.pi/settings-extensions.json` first, then the
+   global file). A truthy environment value does not override a persisted
+   `"false"`. With the channel off, status output has no `live` field, and a
+   child launched while it was off has no key until it is respawned. Windows
+   is unsupported.
+3. **Read `live.channel`.** `connected: true` with an `instanceId` means the
+   parent is authenticated to the child. Otherwise, once the parent has tried
+   to connect, `lastFailure` names the reason: `no_key` (the parent issued no key, for example because the child
+   was launched with the channel off), `no_descriptor` (the child never wrote
+   `channel.json`: an older child, a child still starting, or a child whose
+   endpoint could not start), `descriptor_invalid`, `connect_failed`,
+   `auth_failed`, `version_mismatch`, or `endpoint_saturated`. `live.session`
+   with `sessionLive: false` means the child is reloading or starting.
+4. **Inspect the descriptor and socket without reading secrets.** In the
+   child's artifact directory, `channel.json` names `socketPath`,
+   `instanceId`, `childId`, `pid`, and the protocol range. It must be a regular
+   file owned by you with no group or other permission bits. Its `childId` must
+   match the child's id. The socket must exist, be owned by you, and sit
+   directly in a private (0700) runtime directory:
+   `$XDG_RUNTIME_DIR/pi-subagentura`, `<tmpdir>/pisa-<uid>`, or
+   `/tmp/pisa-<uid>`. Use `ls -ld` on the directory and `ls -l` on the socket.
+   A descriptor that names a missing socket means the endpoint is gone; the
+   parent falls back to typed input and polling. Do not open, copy, or share
+   the parent's key files in `.control-channel-keys`.
+5. **Read the debug logs.** Set `SUBAGENT_DEBUG_LOG_DIR` for the parent and,
+   separately, for the child's mux environment. Parent events include
+   `control_channel_fallback` (`reason` for typed input),
+   `control_channel_connect_failed` (`code`, logged once per change of
+   reason), `control_channel_auth_failed`, `control_channel_version_mismatch`,
+   `control_channel_connected`, `control_channel_command` (`op`, `outcome`,
+   `latencyMs`), `control_channel_bell_poll`, and
+   `control_channel_key_issue_failed`. Child events include
+   `control_channel_listen`, `control_channel_listen_failed` (`reason`, for
+   example `no_key`, `path_too_long`, `unavailable`, or `listen_failed`),
+   `control_channel_handoff_unconfirmed`, `control_channel_deferred_expired`,
+   `control_channel_frame_rejected`, and
+   `control_channel_stale_sockets_removed`. The events never include message
+   text, keys, nonces, or MACs.
+
+Known causes of `unconfirmed`: a message sent just as the child starts a
+manual compaction, and another extension in the child that transforms or
+handles input before this extension sees it. Both may still have delivered
+the text. To turn the channel off as a diagnostic control, use the flag or the
+environment variable for one run instead of changing a persisted setting.
 
 ## Nested Pi process contaminates child artifacts
 

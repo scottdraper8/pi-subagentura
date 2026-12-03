@@ -53,11 +53,26 @@ import {
   formatInteractiveState,
   launchInteractiveSubagent,
   pruneDeadInteractiveSubagents,
-  sendCommandToPane,
   tmuxSetupHint,
   type CurrentPaneActivity,
   type InteractiveSubagentState,
 } from "../interactive-tmux";
+import {
+  abortInteractiveTurn,
+  deliverInteractiveInput,
+  readInteractiveLiveStatus,
+  type InteractiveChannelUnconfirmedReason,
+  type InteractiveDeliveryOutcome,
+  type InteractiveInputMode,
+  type InteractiveLiveStatus,
+  type LiveCommandOutcome,
+} from "../interactive-delivery";
+import type {
+  ControlChannelRefusal,
+  ControlChannelUnavailableReason,
+} from "../control-channel-client";
+import { newCommandKey, type NackCode } from "../control-channel-protocol";
+import { assertNever } from "../assert-never";
 import { debugLog } from "../helpers";
 import { isOrchestratorV2Enabled } from "../completion-turn";
 import { completionDisplayLabel } from "../completion-presentation";
@@ -73,7 +88,10 @@ import {
 } from "../orchestrator-routing";
 import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
 import { registerToolWithDefaultGuidance } from "../tool-guidance";
-import { updateRunningSubagentFooter } from "../artifact-poller";
+import {
+  requestArtifactPoll,
+  updateRunningSubagentFooter,
+} from "../artifact-poller";
 import {
   findSessionScope,
   getStartedSessionScopes,
@@ -125,6 +143,55 @@ const CurrentPaneActivityOutputSchema = Type.Object({
   paneId: Type.Optional(Type.String()),
   session: Type.Optional(Type.String()),
 });
+const InteractiveLiveOutputSchema = Type.Object({
+  channel: Type.Object({
+    connected: Type.Boolean(),
+    instanceId: Type.Optional(Type.String()),
+    lastFailure: Type.Optional(Type.String()),
+  }),
+  session: Type.Optional(
+    Type.Object({
+      sessionLive: Type.Boolean(),
+      isIdle: Type.Boolean(),
+      hasPendingMessages: Type.Boolean(),
+      compacting: Type.Boolean(),
+      activeTurnId: Type.Union([Type.String(), Type.Null()]),
+    }),
+  ),
+  unavailable: Type.Optional(Type.String()),
+  recentCommands: Type.Array(
+    Type.Object({
+      key: Type.String(),
+      op: Type.Union([Type.Literal("message"), Type.Literal("abort")]),
+      mode: Type.Optional(
+        Type.Union([
+          Type.Literal("auto"),
+          Type.Literal("steer"),
+          Type.Literal("follow_up"),
+        ]),
+      ),
+      sentAt: Type.Number(),
+      sent: Type.Union([
+        Type.Literal("accepted"),
+        Type.Literal("duplicate"),
+        Type.Literal("deferred"),
+        Type.Literal("nacked"),
+        Type.Literal("unconfirmed"),
+      ]),
+      outcome: Type.Union([
+        Type.Literal("pending"),
+        Type.Literal("handed_off"),
+        Type.Literal("failed"),
+        Type.Literal("unconfirmed"),
+        Type.Literal("unknown"),
+        Type.Literal("other_instance"),
+        Type.Literal("not_checked"),
+      ]),
+      startedTurn: Type.Optional(Type.Boolean()),
+      code: Type.Optional(Type.String()),
+    }),
+  ),
+});
 const InteractiveStatusItemOutputSchema = Type.Object({
   id: Type.String(),
   name: Type.String({ maxLength: MAX_INTERACTIVE_OUTPUT_NAME_CHARS }),
@@ -156,6 +223,8 @@ const InteractiveStatusItemOutputSchema = Type.Object({
   attachCommand: Type.String(),
   selectPaneCommand: Type.String(),
   sessionFile: Type.String(),
+  /** Advisory control-channel view; artifacts and pane liveness stay authoritative. */
+  live: Type.Optional(InteractiveLiveOutputSchema),
 });
 const InteractiveStatusOutputSchema = Type.Object({
   status: Type.Union([Type.Literal("ok"), Type.Literal("not_found")]),
@@ -236,6 +305,541 @@ const FOLLOWUP_COMPLETION_REMINDER =
 function formatFollowupPreview(message: string): string {
   if (message.length <= MAX_FOLLOWUP_PREVIEW_CHARS) return message;
   return `${message.slice(0, MAX_FOLLOWUP_PREVIEW_CHARS)}… [truncated; ${message.length} chars total]`;
+}
+
+type SendInteractiveMessageStatus =
+  | InteractiveSubagentState["status"]
+  | "invalid_id"
+  | "invalid_request"
+  | "empty_message"
+  | "message_too_large"
+  | "not_found"
+  | "not_live"
+  | "workflow_owned"
+  | "send_failed"
+  | "sent"
+  | "deferred"
+  | "unconfirmed"
+  | "rejected"
+  | "channel_required"
+  | "turn_required"
+  | "aborted";
+
+interface SendInteractiveMessageDetails {
+  id: string;
+  status: SendInteractiveMessageStatus;
+  /** Which path carried the text, when one was attempted. */
+  delivery?: "channel" | "mux";
+  mode?: InteractiveInputMode;
+  /** Idempotency key; matches live.recentCommands in the status tool. */
+  commandKey?: string;
+  /** Child acknowledgement for channel deliveries. */
+  ack?: "accepted" | "duplicate" | "deferred";
+  startedTurn?: boolean;
+  /** Why the channel was not used for a multiplexer delivery. */
+  fallbackReason?: ControlChannelUnavailableReason;
+  /** Channel unavailability, refusal, or unconfirmed reason. */
+  reason?: string;
+  /** The child's refusal code for `rejected`. */
+  code?: NackCode;
+  ifTurnId?: string;
+  messageLength?: number;
+  maxBytes?: number;
+  paneId?: string;
+  error?: string;
+  persistenceWarning?: string;
+  messagePreview?: string;
+  messageTruncated?: boolean;
+}
+
+type SendInteractiveMessageResult =
+  AgentToolResult<SendInteractiveMessageDetails>;
+
+interface SendResultBase {
+  readonly id: string;
+  readonly paneId: string;
+  readonly mode: InteractiveInputMode;
+  readonly commandKey: string;
+}
+
+function sendRequestError(
+  params: { mode?: string; ifTurnId?: string },
+  abort: boolean,
+  message: string,
+): string | undefined {
+  if (abort) {
+    if (message.length > 0 || params.mode !== undefined) {
+      return "abort cannot be combined with message or mode; send the follow-up in a separate call after the abort.";
+    }
+    return undefined;
+  }
+  if (params.ifTurnId !== undefined) {
+    return "ifTurnId applies only with abort: true.";
+  }
+  return undefined;
+}
+
+/**
+ * A targeted ordinary poll of one state. It starts after any in-flight tick,
+ * so it reads every byte the child appended before acknowledging the send.
+ */
+async function pollPriorTurn(state: InteractiveSubagentState): Promise<void> {
+  const owner = state.sessionOwner;
+  if (!owner) return;
+  try {
+    await requestArtifactPoll(owner, [state.id]);
+  } catch (error) {
+    debugLog("warn", "interactive_followup_prior_poll_failed", {
+      id: state.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** Turn and completion-policy bookkeeping for a message that may run. */
+function applyFollowupBookkeeping(
+  state: InteractiveSubagentState,
+  turn: {
+    readonly startsNewTurn: boolean;
+    readonly releasesWorkflow: boolean;
+    /** False for an unconfirmed send, which may or may not run. */
+    readonly confirmed: boolean;
+  },
+): string | undefined {
+  if (turn.releasesWorkflow) {
+    state.completionOwner = "standalone";
+    state.workflowId = undefined;
+  }
+  if (!turn.startsNewTurn) return undefined;
+  state.completionPolicy = "each";
+  // `state.telemetryCompletionPolicy` is deliberately left alone. It is an
+  // agent-creation dimension already reported by `agent_created`, and
+  // re-stamping it here would make one agent id report two values across
+  // its own lifecycle events.
+  state.completionGroupId = undefined;
+  if (!state.parentSessionId) return undefined;
+  try {
+    updateInteractiveState(state.cwd, state.id, (entry) => {
+      entry.completionPolicy = "each";
+      delete entry.completionGroupId;
+    });
+  } catch (error) {
+    debugLog("warn", "interactive_followup_policy_persist_failed", {
+      id: state.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return `${turn.confirmed ? "The message was sent" : "The message may have been delivered"}, but the new completion policy could not be persisted; reload may require manual recovery.`;
+  }
+  return undefined;
+}
+
+// ── Deferred follow-ups ────────────────────────────────────────────────
+
+/**
+ * Keys of deferred messages sent to a child the parent saw running. A
+ * deferred ack cannot say whether the message will start a turn, so the
+ * policy reset waits for a later live read that reports the hand-off.
+ */
+const pendingDeferredResets = new WeakMap<
+  InteractiveSubagentState,
+  Set<string>
+>();
+const resolvingDeferredResets = new WeakSet<InteractiveSubagentState>();
+
+function recordDeferredReset(
+  state: InteractiveSubagentState,
+  key: string,
+): void {
+  const pending = pendingDeferredResets.get(state) ?? new Set<string>();
+  pending.add(key);
+  pendingDeferredResets.set(state, pending);
+}
+
+/** True once the child will not report anything new for the key. */
+function settlesDeferredKey(outcome: LiveCommandOutcome): boolean {
+  switch (outcome) {
+    case "pending":
+    case "not_checked":
+      return false;
+    case "handed_off":
+    case "failed":
+    case "unconfirmed":
+    case "unknown":
+    case "other_instance":
+      return true;
+    default:
+      return assertNever(outcome);
+  }
+}
+
+/**
+ * Applies a deferred message's reset once a live read shows that it started
+ * a turn. As for a running child's send, the prior turn is polled first so
+ * its completion keeps the policy and group it ran with. Keys that settle
+ * without starting a turn, or age out of the recent window, are dropped.
+ */
+export async function applyDeferredFollowupResets(
+  state: InteractiveSubagentState,
+  live: InteractiveLiveStatus | undefined,
+): Promise<void> {
+  const pending = pendingDeferredResets.get(state);
+  if (!pending) return;
+  if (
+    live === undefined ||
+    (state.status !== "running" && state.status !== "idle")
+  ) {
+    // The channel is off or the child is gone: no outcome can arrive.
+    pendingDeferredResets.delete(state);
+    return;
+  }
+  let startedTurn = false;
+  for (const key of [...pending]) {
+    const command = live.recentCommands.find((entry) => entry.key === key);
+    if (command === undefined || settlesDeferredKey(command.outcome)) {
+      pending.delete(key);
+    }
+    if (command?.outcome === "handed_off" && command.startedTurn === true) {
+      startedTurn = true;
+    }
+  }
+  if (startedTurn || pending.size === 0) pendingDeferredResets.delete(state);
+  if (!startedTurn) return;
+  await pollPriorTurn(state);
+  // applyFollowupBookkeeping already logged a persistence failure; there is
+  // no send result left to carry its warning.
+  applyFollowupBookkeeping(state, {
+    startsNewTurn: true,
+    releasesWorkflow: false,
+    confirmed: true,
+  });
+}
+
+/**
+ * The maintenance-tick path: asks each of the owner's children with a
+ * pending deferred message for its outcome. One read per child at a time.
+ */
+export async function resolveDeferredFollowupResets(
+  owner: SessionOwnerToken,
+): Promise<void> {
+  const scope = resolveLiveSessionScope(owner);
+  if (!scope) return;
+  const waiting = [...scope.interactiveStates.values()].filter(
+    (state) =>
+      pendingDeferredResets.has(state) && !resolvingDeferredResets.has(state),
+  );
+  await Promise.all(
+    waiting.map(async (state) => {
+      resolvingDeferredResets.add(state);
+      try {
+        await applyDeferredFollowupResets(
+          state,
+          await readInteractiveLiveStatus(state),
+        );
+      } finally {
+        resolvingDeferredResets.delete(state);
+      }
+    }),
+  );
+}
+
+function deliveredSendResult(
+  recipientLabel: string,
+  base: SendResultBase,
+  message: string,
+  outcome: Extract<InteractiveDeliveryOutcome, { outcome: "delivered" }>,
+  persistenceWarning: string | undefined,
+): SendInteractiveMessageResult {
+  const messagePreview = formatFollowupPreview(message);
+  const messageTruncated = message.length > MAX_FOLLOWUP_PREVIEW_CHARS;
+  const deferred = outcome.delivery === "channel" && outcome.ack === "deferred";
+  const route =
+    outcome.delivery === "channel" ? " through the control channel" : "";
+  const deferredNote = deferred
+    ? `\n\nThe child queued the message and will deliver it after its current hand-off, compaction, or reload. Do not resend; confirm with get_interactive_subagent_status (live.recentCommands, key ${base.commandKey}).`
+    : "";
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `${deferred ? "Queued" : "Sent"} follow-up to ${recipientLabel} (${message.length} chars) in pane ${base.paneId}${route}.` +
+          `\n\nMessage sent:\n${messagePreview}` +
+          deferredNote +
+          (persistenceWarning ? `\n\nWarning: ${persistenceWarning}` : ""),
+      },
+    ],
+    details: {
+      ...base,
+      ...(persistenceWarning ? { persistenceWarning } : {}),
+      messageLength: message.length,
+      messagePreview,
+      messageTruncated,
+      delivery: outcome.delivery,
+      ...(outcome.delivery === "channel"
+        ? {
+            ack: outcome.ack,
+            ...(outcome.startedTurn === undefined
+              ? {}
+              : { startedTurn: outcome.startedTurn }),
+          }
+        : { fallbackReason: outcome.fallbackReason }),
+      status: deferred ? "deferred" : "sent",
+    },
+  };
+}
+
+function unconfirmedSendResult(
+  recipientLabel: string,
+  base: SendResultBase,
+  outcome: Extract<InteractiveDeliveryOutcome, { outcome: "unconfirmed" }>,
+  persistenceWarning: string | undefined,
+): SendInteractiveMessageResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `Delivery to ${recipientLabel} is unconfirmed (${outcome.reason}): the message may or may not have reached the child. ` +
+          `Do not resend it. ${unconfirmedFollowUpAdvice(outcome.reason, base.commandKey)}` +
+          (persistenceWarning ? `\n\nWarning: ${persistenceWarning}` : ""),
+      },
+    ],
+    details: {
+      ...base,
+      ...(persistenceWarning ? { persistenceWarning } : {}),
+      status: "unconfirmed",
+      delivery: "channel",
+      reason: outcome.reason,
+    },
+  };
+}
+
+/**
+ * Only a command whose frame reached an instance is recorded; an `error`
+ * result may have been written but was never recorded under its key.
+ */
+function unconfirmedFollowUpAdvice(
+  reason: InteractiveChannelUnconfirmedReason,
+  commandKey: string,
+): string {
+  return reason === "error"
+    ? "Check get_interactive_subagent_status (live.session) and read the child's artifact to see whether it arrived."
+    : `Check get_interactive_subagent_status for live.recentCommands key ${commandKey}, or read the child's artifact.`;
+}
+
+function nackAdvice(code: NackCode): string {
+  switch (code) {
+    case "aborted":
+      return "An abort superseded it before the child received it.";
+    case "precondition_failed":
+      return "The child's current turn did not match.";
+    case "not_ready":
+      return "The child is not ready (it may be reloading); try again shortly.";
+    case "conflict":
+      return "Its idempotency key was already used for different content.";
+    case "too_large":
+    case "invalid":
+    case "unsupported_op":
+      return "The child cannot accept this request.";
+    default:
+      return assertNever(code);
+  }
+}
+
+function channelRequiredResult(
+  id: string,
+  base: Omit<SendResultBase, "mode"> & { readonly mode?: InteractiveInputMode },
+  reason: ControlChannelUnavailableReason,
+): SendInteractiveMessageResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `Interactive sub-agent ${id} has no usable control channel (${reason}); ` +
+          `${base.mode === "follow_up" ? "follow_up delivery" : "abort"} needs it, and nothing was sent or typed. ` +
+          (base.mode === "follow_up"
+            ? "Use mode auto to type the message into the pane instead."
+            : "The turn keeps running."),
+      },
+    ],
+    details: { ...base, status: "channel_required", reason },
+    isError: true,
+  };
+}
+
+function refusedResult(
+  id: string,
+  base: Omit<SendResultBase, "mode"> & { readonly mode?: InteractiveInputMode },
+  reason: ControlChannelRefusal,
+): SendInteractiveMessageResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text: `Interactive sub-agent ${id} was ${reason === "cancelled" ? "cancelled" : "removed or is closing"} while sending; nothing was delivered.`,
+      },
+    ],
+    details: {
+      ...base,
+      status: reason === "cancelled" ? "cancelled" : "not_live",
+      reason,
+    },
+    isError: true,
+  };
+}
+
+interface AbortResultBase {
+  readonly id: string;
+  readonly paneId: string;
+  readonly commandKey: string;
+  readonly ifTurnId?: string;
+}
+
+async function abortInteractiveTurnResult(
+  state: InteractiveSubagentState,
+  commandKey: string,
+  ifTurnId: string | undefined,
+): Promise<SendInteractiveMessageResult> {
+  const outcome = await abortInteractiveTurn(state, {
+    key: commandKey,
+    ...(ifTurnId === undefined ? {} : { ifTurnId }),
+  });
+  const base: AbortResultBase = {
+    id: state.id,
+    paneId: state.paneId,
+    commandKey,
+    ...(ifTurnId === undefined ? {} : { ifTurnId }),
+  };
+  switch (outcome.outcome) {
+    case "aborted":
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Aborted the current turn of interactive sub-agent ${state.id}${ifTurnId ? ` (turn ${ifTurnId})` : ""}. The child stays open for follow-up messages.`,
+          },
+        ],
+        details: { ...base, status: "aborted", delivery: "channel" },
+      };
+    case "nacked":
+      return abortNackedResult(base, outcome.code);
+    case "unconfirmed":
+      return abortUnconfirmedResult(base, outcome.reason);
+    case "channel_required":
+      return channelRequiredResult(state.id, base, outcome.reason);
+    case "refused":
+      return refusedResult(state.id, base, outcome.reason);
+    case "rejected":
+      return {
+        content: [
+          {
+            type: "text",
+            text: `The abort request for interactive sub-agent ${state.id} is invalid; check ifTurnId.`,
+          },
+        ],
+        details: { ...base, status: "invalid_request", error: "invalid" },
+        isError: true,
+      };
+    default:
+      return assertNever(outcome);
+  }
+}
+
+function abortNackedResult(
+  base: AbortResultBase,
+  code: NackCode,
+): SendInteractiveMessageResult {
+  const { id, ifTurnId } = base;
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          code === "precondition_failed"
+            ? `Nothing was aborted: interactive sub-agent ${id} is not running ${ifTurnId ? `turn ${ifTurnId}` : "that turn"}. Check get_interactive_subagent_status (live.session.activeTurnId) and pass ifTurnId to abort a different turn.`
+            : `Interactive sub-agent ${id} rejected the abort (${code}). ${nackAdvice(code)}`,
+      },
+    ],
+    details: { ...base, status: "rejected", delivery: "channel", code },
+    isError: true,
+  };
+}
+
+function abortUnconfirmedResult(
+  base: AbortResultBase,
+  reason: InteractiveChannelUnconfirmedReason,
+): SendInteractiveMessageResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text: `The abort for interactive sub-agent ${base.id} is unconfirmed (${reason}); the turn may or may not have stopped. ${unconfirmedFollowUpAdvice(reason, base.commandKey)}`,
+      },
+    ],
+    details: { ...base, status: "unconfirmed", delivery: "channel", reason },
+  };
+}
+
+/** A JSON-shaped copy for structured content. */
+function liveStatusOutput(
+  live: InteractiveLiveStatus,
+): Static<typeof InteractiveLiveOutputSchema> {
+  return {
+    channel: {
+      connected: live.channel.connected,
+      ...(live.channel.instanceId === undefined
+        ? {}
+        : { instanceId: live.channel.instanceId }),
+      ...(live.channel.lastFailure === undefined
+        ? {}
+        : { lastFailure: live.channel.lastFailure }),
+    },
+    ...(live.session === undefined ? {} : { session: { ...live.session } }),
+    ...(live.unavailable === undefined
+      ? {}
+      : { unavailable: live.unavailable }),
+    recentCommands: live.recentCommands.map((command) => ({ ...command })),
+  };
+}
+
+/** Text form of the advisory live section for the status tool. */
+function formatInteractiveLiveStatus(
+  live: InteractiveLiveStatus | undefined,
+): string {
+  if (!live) return "";
+  const lines = [
+    `Control channel (advisory): ${live.channel.connected ? "connected" : `not connected${live.channel.lastFailure ? ` (${live.channel.lastFailure})` : ""}`}`,
+  ];
+  if (live.session) {
+    const session = live.session;
+    lines.push(
+      session.sessionLive
+        ? `Live child: ${session.isIdle ? "idle" : "running"}` +
+            (session.activeTurnId
+              ? `, active turn ${session.activeTurnId}`
+              : "") +
+            (session.hasPendingMessages ? ", messages queued" : "") +
+            (session.compacting ? ", compacting" : "")
+        : "Live child: reloading or starting",
+    );
+  } else if (live.unavailable) {
+    lines.push(`Live child: unavailable (${live.unavailable})`);
+  }
+  for (const command of live.recentCommands) {
+    const label =
+      command.op === "abort" ? "abort" : `message (${command.mode ?? "auto"})`;
+    const detail =
+      command.outcome === "handed_off" && command.startedTurn
+        ? ", started a turn"
+        : command.code
+          ? ` (${command.code})`
+          : "";
+    lines.push(
+      `Recent command ${command.key}: ${label}, sent ${command.sent}, now ${command.outcome}${detail}`,
+    );
+  }
+  return `\n${lines.join("\n")}`;
 }
 
 type InitialRoutingMetadataResult =
@@ -1081,21 +1685,36 @@ export function registerInteractiveSubagentTools(
         };
       }
 
-      const sections = states.map((state) => {
-        return formatInteractiveState(state);
+      // Advisory and bounded by the channel's state timeout; never mux input.
+      const live = await Promise.all(
+        states.map((state) => readInteractiveLiveStatus(state)),
+      );
+      await Promise.all(
+        states.map((state, index) =>
+          applyDeferredFollowupResets(state, live[index]),
+        ),
+      );
+      const sections = states.map((state, index) => {
+        return (
+          formatInteractiveState(state) +
+          formatInteractiveLiveStatus(live[index])
+        );
       });
 
       return {
         content: [{ type: "text", text: sections.join("\n\n---\n\n") }],
         details: {
           count: states.length,
-          subagents: states.map((state) => ({ ...state })),
+          subagents: states.map((state, index) => ({
+            ...state,
+            ...(live[index] === undefined ? {} : { live: live[index] }),
+          })),
         },
         structuredContent: {
           status: "ok",
           ...(params.jobId === undefined ? {} : { jobId: params.jobId }),
           count: states.length,
-          subagents: states.map((state) => ({
+          subagents: states.map((state, index) => ({
             id: state.id,
             name: state.name.slice(0, MAX_INTERACTIVE_OUTPUT_NAME_CHARS),
             status: state.status,
@@ -1121,6 +1740,9 @@ export function registerInteractiveSubagentTools(
             attachCommand: state.attachCommand,
             selectPaneCommand: state.selectPaneCommand,
             sessionFile: state.sessionFile,
+            ...(live[index] === undefined
+              ? {}
+              : { live: liveStatusOutput(live[index]) }),
           })),
         },
       };
@@ -1200,8 +1822,10 @@ export function registerInteractiveSubagentTools(
   // ── Tool: send a follow-up message to a live interactive sub-agent ──────
   // The child REPL stays open after `done` (see buildChildSubagentProtocol in
   // interactive-tmux.ts), so the parent can push a new prompt into the same
-  // session via tmux send-keys. Model context is preserved across messages —
-  // this is a true follow-up turn, not a fresh spawn.
+  // session. The control channel hands the text to the child's Pi as a user
+  // message; without a channel the text is typed into the pane. Model context
+  // is preserved across messages — this is a true follow-up turn, not a fresh
+  // spawn.
   //
   // Caps: the message must be non-empty (an empty Enter in the REPL would submit a
   // blank prompt) and at most MAX_FOLLOWUP_BYTES UTF-8 bytes (symmetric with
@@ -1211,51 +1835,73 @@ export function registerInteractiveSubagentTools(
     name: "send_interactive_subagent_message",
     label: "Send Interactive Subagent Message",
     description: [
-      "Send a follow-up prompt to a live interactive sub-agent. The message is delivered into the",
-      "child's existing REPL via tmux send-keys, so the child's model context is preserved — this",
-      "is a true follow-up turn, not a fresh spawn. A workflow-owned child can accept a follow-up",
-      "only after its completed turn is idle and its workflow runner has consumed the result. It is",
-      "promoted to standalone only after that follow-up is sent successfully. An idle follow-up resets",
-      "future completion delivery to independent each; a source can satisfy a group only once, so later",
-      "turns from that source/group are also independent. The child will run the new turn and (per its",
-      "system prompt) call '$ARTIFACT_DIR/cli.mjs done 0' again when it finishes. Use",
-      "get_interactive_subagent_status to check the pane state first if you're not sure it's still alive.",
+      "Send a follow-up prompt to a live interactive sub-agent, or abort its current turn. The child's model",
+      "context is preserved — this is a true follow-up turn, not a fresh spawn. When the child has a control",
+      "channel the text arrives as a user message (details.delivery 'channel') and is literal: a leading '/' or",
+      "'!' is not run as a command. Otherwise the text is typed into the child's pane (details.delivery 'mux'),",
+      "where the child's editor interprets a leading '/' or '!'.",
+      "mode 'auto' (default) and 'steer' steer a running child after its current tool calls and start a new",
+      "turn when it is idle. mode 'follow_up' waits until the child finishes its current work; it needs the",
+      "control channel and returns status 'channel_required' without typing anything when there is none.",
+      "abort: true (omit message and mode) aborts the child's current turn through the control channel. It",
+      "applies only while the turn in ifTurnId is active; ifTurnId defaults to the last turn the parent observed,",
+      "and without either the abort returns status 'turn_required' and sends nothing. A workflow-owned child cannot",
+      "be aborted while it runs (status 'workflow_owned'); cancel the workflow instead.",
+      "Status 'deferred' means the child queued the message; status 'unconfirmed' means it may or may not have",
+      "been delivered. In both cases do not resend; check get_interactive_subagent_status (live.recentCommands,",
+      "matched by details.commandKey) for the outcome.",
+      "A workflow-owned child can accept a follow-up only after its completed turn is idle and its workflow",
+      "runner has consumed the result. It is promoted to standalone only after that follow-up is sent",
+      "successfully. An idle follow-up resets future completion delivery to independent each; a source can",
+      "satisfy a group only once, so later turns from that source/group are also independent. The child will",
+      "run the new turn and (per its system prompt) call '$ARTIFACT_DIR/cli.mjs done 0' again when it",
+      "finishes. Use get_interactive_subagent_status to check the pane state first if you're not sure it's",
+      "still alive.",
     ].join("\n"),
     parameters: Type.Object({
       id: Type.String({
         description:
           "Interactive sub-agent ID returned by subagent_interactive",
       }),
-      message: Type.String({
-        description:
-          "The follow-up prompt text to send into the child's REPL (must be non-empty; max 64 KiB)",
-      }),
+      message: Type.Optional(
+        Type.String({
+          description:
+            "The follow-up prompt text for the child (must be non-empty; max 64 KiB). Omit only with abort.",
+        }),
+      ),
+      mode: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal("auto"),
+            Type.Literal("steer"),
+            Type.Literal("follow_up"),
+          ],
+          {
+            description:
+              "auto (default) or steer: steer a running child, start a turn when idle. follow_up: wait until the child finishes; control channel only.",
+          },
+        ),
+      ),
+      abort: Type.Optional(
+        Type.Boolean({
+          description:
+            "Abort the child's current turn instead of sending a message. Control channel only.",
+        }),
+      ),
+      ifTurnId: Type.Optional(
+        Type.String({
+          minLength: 1,
+          maxLength: MAX_TURN_ID_LENGTH,
+          description:
+            "With abort: abort only while this child turn is active. Defaults to the last turn the parent observed.",
+        }),
+      ),
     }),
 
     async execute(
-      _toolCallId,
+      toolCallId,
       params,
-    ): Promise<
-      AgentToolResult<{
-        id: string;
-        status:
-          | InteractiveSubagentState["status"]
-          | "invalid_id"
-          | "empty_message"
-          | "message_too_large"
-          | "not_found"
-          | "workflow_owned"
-          | "send_failed"
-          | "sent";
-        messageLength?: number;
-        maxBytes?: number;
-        paneId?: string;
-        error?: string;
-        persistenceWarning?: string;
-        messagePreview?: string;
-        messageTruncated?: boolean;
-      }>
-    > {
+    ): Promise<AgentToolResult<SendInteractiveMessageDetails>> {
       // Validate the id shape first for a precise error.
       if (!isValidSubagentId(params.id)) {
         return {
@@ -1269,10 +1915,24 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
+      const message = params.message ?? "";
+      const abort = params.abort === true;
+      const requestError = sendRequestError(params, abort, message);
+      if (requestError) {
+        return {
+          content: [{ type: "text", text: requestError }],
+          details: {
+            id: params.id,
+            status: "invalid_request",
+            error: requestError,
+          },
+          isError: true,
+        };
+      }
       // Content validation (no registry I/O): fail fast on empty / oversized messages.
       // An empty message would submit a blank Enter in the child REPL; an oversized message
       // is more than the child can usefully consume and risks blowing the REPL history.
-      if (params.message.trim().length === 0) {
+      if (!abort && message.trim().length === 0) {
         return {
           content: [
             {
@@ -1284,7 +1944,7 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
-      const messageBytes = Buffer.byteLength(params.message, "utf8");
+      const messageBytes = Buffer.byteLength(message, "utf8");
       if (messageBytes > MAX_FOLLOWUP_BYTES) {
         return {
           content: [
@@ -1343,101 +2003,158 @@ export function registerInteractiveSubagentTools(
           isError: true,
         };
       }
-      // sendCommandToPane uses send-keys + Enter; it throws synchronously if the
-      // pane is gone (e.g. the child exited between the status check and now).
-      // Wrap so the parent gets a structured error instead of an exception trace.
-      const startsNewTurn = state.status === "idle";
-      try {
-        sendCommandToPane(state, params.message + FOLLOWUP_COMPLETION_REMINDER);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Failed to send message to interactive sub-agent ${params.id}: ${msg}`,
+      // One random key per invocation: the client reuses it for its own
+      // retries, and the child deduplicates those. Tool-call ids are not
+      // used, because a provider may reuse them for a new request.
+      const commandKey = newCommandKey();
+      if (abort) {
+        const ifTurnId = params.ifTurnId ?? state.activeTurnId;
+        if (ifTurnId === undefined) {
+          // Never abort a turn the parent has not identified.
+          const text = `Nothing was aborted: the parent has not observed a turn of interactive sub-agent ${params.id}. Check get_interactive_subagent_status (live.session.activeTurnId) and pass it as ifTurnId.`;
+          return {
+            content: [{ type: "text", text }],
+            details: {
+              id: params.id,
+              paneId: state.paneId,
+              status: "turn_required",
             },
-          ],
-          details: {
-            id: params.id,
-            status: "send_failed",
-            paneId: state.paneId,
-            error: msg,
-          },
-          isError: true,
-        };
-      }
-      captureTelemetry(
-        registration?.scope?.telemetry,
-        {
-          event: "interactive_message_sent",
-          direction: "parent_to_child",
-          count: 1,
-        },
-        // Without a usable tool-call id every send collapses onto one constant
-        // key and only the first is ever recorded. Retry protection is worth
-        // having when the id exists and is worth losing when it does not.
-        _toolCallId ? { dedupeKey: `interactive-message:${_toolCallId}` } : {},
-      );
-      // Reaching the send proves both workflow release conditions held at the guard above.
-      if (
-        state.completionOwner === "workflow" &&
-        state.workflowResultConsumed &&
-        state.status === "idle"
-      ) {
-        state.completionOwner = "standalone";
-        state.workflowId = undefined;
-      }
-      let persistenceWarning: string | undefined;
-      if (startsNewTurn) {
-        state.completionPolicy = "each";
-        // `state.telemetryCompletionPolicy` is deliberately left alone. It is an
-        // agent-creation dimension already reported by `agent_created`, and
-        // re-stamping it here would make one agent id report two values across
-        // its own lifecycle events.
-        state.completionGroupId = undefined;
-        if (state.parentSessionId) {
-          try {
-            updateInteractiveState(state.cwd, state.id, (entry) => {
-              entry.completionPolicy = "each";
-              delete entry.completionGroupId;
-            });
-          } catch (error) {
-            persistenceWarning =
-              "The message was sent, but the new completion policy could not be persisted; reload may require manual recovery.";
-            debugLog("warn", "interactive_followup_policy_persist_failed", {
-              id: state.id,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }
+            isError: true,
+          };
         }
+        return abortInteractiveTurnResult(state, commandKey, ifTurnId);
       }
-      const messagePreview = formatFollowupPreview(params.message);
-      const messageTruncated =
-        params.message.length > MAX_FOLLOWUP_PREVIEW_CHARS;
+      const mode = params.mode ?? "auto";
+      // Bookkeeping reads the state the parent saw when it decided to send.
+      const wasIdle = state.status === "idle";
+      // Reaching the send proves both workflow release conditions held at the guard above.
+      const releasesWorkflow =
+        state.completionOwner === "workflow" &&
+        state.workflowResultConsumed === true &&
+        wasIdle;
+      const outcome = await deliverInteractiveInput(state, {
+        text: message + FOLLOWUP_COMPLETION_REMINDER,
+        mode,
+        key: commandKey,
+      });
       const recipientLabel = isOrchestratorV2Enabled(pi)
         ? completionDisplayLabel(state.name, "interactive sub-agent")
         : `interactive sub-agent ${params.id}`;
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `Sent follow-up to ${recipientLabel} (${params.message.length} chars) in pane ${state.paneId}.` +
-              `\n\nMessage sent:\n${messagePreview}` +
-              (persistenceWarning ? `\n\nWarning: ${persistenceWarning}` : ""),
-          },
-        ],
-        details: {
-          id: params.id,
-          ...(persistenceWarning ? { persistenceWarning } : {}),
-          paneId: state.paneId,
-          messageLength: params.message.length,
-          messagePreview,
-          messageTruncated,
-          status: "sent",
-        },
-      };
+      const base = { id: params.id, paneId: state.paneId, mode, commandKey };
+      switch (outcome.outcome) {
+        case "delivered":
+        case "unconfirmed": {
+          // An unconfirmed message may still run, so the parent prepares for
+          // the turn it could start, exactly as for a delivered one.
+          const startsNewTurn =
+            outcome.outcome === "delivered" && outcome.delivery === "channel"
+              ? (outcome.startedTurn ?? wasIdle)
+              : wasIdle;
+          if (startsNewTurn && !wasIdle) {
+            // The child finished its prior turn before the parent polled that
+            // completion. It must be delivered under the policy and group it
+            // ran with, so poll it before the reset below.
+            await pollPriorTurn(state);
+          }
+          const persistenceWarning = applyFollowupBookkeeping(state, {
+            startsNewTurn,
+            releasesWorkflow,
+            confirmed: outcome.outcome === "delivered",
+          });
+          if (
+            !startsNewTurn &&
+            outcome.outcome === "delivered" &&
+            outcome.delivery === "channel" &&
+            outcome.ack === "deferred"
+          ) {
+            // Whether it starts a turn is known only after the hand-off.
+            recordDeferredReset(state, commandKey);
+          }
+          if (outcome.outcome === "unconfirmed") {
+            return unconfirmedSendResult(
+              recipientLabel,
+              base,
+              outcome,
+              persistenceWarning,
+            );
+          }
+          captureTelemetry(
+            registration?.scope?.telemetry,
+            {
+              event: "interactive_message_sent",
+              direction: "parent_to_child",
+              transport: outcome.delivery,
+              count: 1,
+            },
+            // Without a usable tool-call id every send collapses onto one constant
+            // key and only the first is ever recorded. Retry protection is worth
+            // having when the id exists and is worth losing when it does not.
+            toolCallId
+              ? { dedupeKey: `interactive-message:${toolCallId}` }
+              : {},
+          );
+          return deliveredSendResult(
+            recipientLabel,
+            base,
+            message,
+            outcome,
+            persistenceWarning,
+          );
+        }
+        case "mux_failed":
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Failed to send message to interactive sub-agent ${params.id}: ${outcome.error}`,
+              },
+            ],
+            details: {
+              ...base,
+              status: "send_failed",
+              delivery: "mux",
+              error: outcome.error,
+            },
+            isError: true,
+          };
+        case "nacked":
+          return {
+            content: [
+              {
+                type: "text",
+                text: `The ${recipientLabel} rejected the message (${outcome.code}); it was not delivered. ${nackAdvice(outcome.code)}`,
+              },
+            ],
+            details: {
+              ...base,
+              status: "rejected",
+              delivery: "channel",
+              code: outcome.code,
+            },
+            isError: true,
+          };
+        case "channel_required":
+          return channelRequiredResult(params.id, base, outcome.reason);
+        case "refused":
+          return refusedResult(params.id, base, outcome.reason);
+        case "rejected":
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Message for interactive sub-agent ${params.id} cannot be delivered (${outcome.reason}); nothing was sent.`,
+              },
+            ],
+            details: {
+              ...base,
+              status: "invalid_request",
+              error: outcome.reason,
+            },
+            isError: true,
+          };
+        default:
+          return assertNever(outcome);
+      }
     },
   });
 

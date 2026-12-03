@@ -18,6 +18,8 @@ describe("incremental TypeScript checks", () => {
       expect.arrayContaining([
         "src/identifier-types.ts",
         "src/usage.ts",
+        "src/control-channel-protocol.ts",
+        "src/control-channel-paths.ts",
         "typechecks/core.test-d.ts",
       ]),
     );

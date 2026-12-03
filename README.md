@@ -207,7 +207,7 @@ The extension registers these public tools for parent agents.
 | `subagent_interactive`                  | Launch an attachable Pi child in the verified terminal, including cmux. |
 | `get_interactive_subagent_status`       | Inspect attachable child sessions                                       |
 | `cancel_interactive_subagent`           | Kill an attachable child pane                                           |
-| `send_interactive_subagent_message`     | Send a follow-up while preserving child context                         |
+| `send_interactive_subagent_message`     | Send a follow-up or abort the current turn, preserving child context    |
 | `list_subagent_artifacts`               | List durable interactive-agent artifacts                                |
 | `read_subagent_artifact`                | Read lifecycle events and output snapshots                              |
 | `cleanup_subagent_artifacts`            | Remove expired artifact directories and stale registry entries          |
@@ -393,17 +393,17 @@ Install the optional settings panel once with:
 pi install npm:@juanibiapina/pi-extension-settings
 ```
 
-The extension exposes three settings: `max-depth`, `hide-agent-list`, and
-`telemetry`. Use `/extension-settings` for global settings. Whether a project
-value can override the global one is per-setting — see the scope rules below;
-`max-depth` and `telemetry` are project-overridable, while `hide-agent-list`
-alone remains global-only. The optional package's
+The extension exposes four settings: `max-depth`, `hide-agent-list`,
+`telemetry`, and `control-channel`. Use `/extension-settings` for global
+settings. Whether a project value can override the global one is per-setting —
+see the scope rules below; `max-depth`, `telemetry`, and `control-channel` are
+project-overridable, while `hide-agent-list` alone remains global-only. The optional package's
 `/extension-settings-local` command is not session-cwd-correct in the pinned
 `@juanibiapina/pi-extension-settings@0.9.1`: it resolves local settings from
 Node's process cwd instead of Pi's command context. Do not use that command for
 cross-project sessions. It also still renders a `hide-agent-list` row, but
 setting it there is a no-op because that setting is global-only. For a
-session-local `max-depth` or `telemetry`, edit
+session-local `max-depth`, `telemetry`, or `control-channel`, edit
 `<session-cwd>/.pi/settings-extensions.json` manually, using the exact cwd of
 the Pi session. `max-depth` controls Orchestratorv2 lineage depth and defaults
 to `2`, or `4` with `--orchestratorv2 --split` when no persisted or CLI override
@@ -412,12 +412,14 @@ shows the ordinary default of `2`. `hide-agent-list` defaults to `false` and onl
 per-agent activity widget rows. `telemetry` controls anonymous product
 analytics, defaults to the string `"true"` (enabled), and is
 project-overridable. Persisted `telemetry` values must be `"true"` or
-`"false"`.
+`"false"`. `control-channel` controls the
+[interactive control channel](#interactive-control-channel), defaults to
+`"true"` (enabled), is project-overridable, and accepts `"true"` or `"false"`.
 
 The running footer, list/status tools, and visual agent supervisor remain
 available.
 
-All three settings can also be configured without the panel. The global file
+All four settings can also be configured without the panel. The global file
 `~/.pi/agent/settings-extensions.json` accepts these keys:
 
 ```json
@@ -425,19 +427,22 @@ All three settings can also be configured without the panel. The global file
   "pi-subagentura": {
     "max-depth": "4",
     "hide-agent-list": "true",
-    "telemetry": "false"
+    "telemetry": "false",
+    "control-channel": "true"
   }
 }
 ```
 
 The project-local file `<project>/.pi/settings-extensions.json` is read for
-`max-depth` and `telemetry`; `hide-agent-list` remains global-only:
+`max-depth`, `telemetry`, and `control-channel`; `hide-agent-list` remains
+global-only:
 
 ```json
 {
   "pi-subagentura": {
     "max-depth": "6",
-    "telemetry": "true"
+    "telemetry": "true",
+    "control-channel": "false"
   }
 }
 ```
@@ -456,14 +461,21 @@ Scope rules:
   defaults to `"true"` when neither scope supplies a valid value. Both
   persisted values are authoritative at project scope: local `"true"` and local
   `"false"` each override the global value.
+- `control-channel` is read project-local first, with the global file as
+  fallback, and defaults to `"true"`. Local `"true"` and local `"false"` each
+  override the global value. The `--no-subagentura-control-channel` flag and a
+  falsy `PI_SUBAGENTURA_CONTROL_CHANNEL` (`0`, `false`, `off`, or `no`) are
+  evaluated first and disable the channel; a truthy environment value is not a
+  decision and cannot override a persisted `"false"`.
 
 An invalid persisted value never aborts a session. Every global or project
 file that is read is validated; malformed files or values are reported without
 exposing file contents, the invalid candidate is ignored, and resolution
 continues to the next applicable scope or documented defaults (`max-depth` `2`, or `4` with `--split`,
-`hide-agent-list` `false`, `telemetry` `"true"`). The extension reports the
-ignored setting in the TUI at the start of a root session, and to the debug log
-otherwise.
+`hide-agent-list` `false`, `telemetry` `"true"`, `control-channel` `"true"`).
+The extension reports the ignored setting in the TUI at the start of a root
+session, and to the debug log otherwise. An invalid `control-channel` value is
+reported only to the debug log.
 
 Telemetry configuration has three source families: environment variables,
 persisted extension settings, and launch flags. The extension also exposes these
@@ -476,6 +488,7 @@ validated launch flags for advanced configurations:
 - `--subagentura-telemetry` — presence-only boolean flag, enabled by default; it
   is not an opt-out and does not bypass persisted telemetry precedence.
 - `--no-subagentura-telemetry` — presence-only opt-out for anonymous product analytics. The exact events and other opt-outs are documented in [Anonymous product telemetry](#anonymous-product-telemetry).
+- `--no-subagentura-control-channel` — presence-only kill switch for the [interactive control channel](#interactive-control-channel); a falsy `PI_SUBAGENTURA_CONTROL_CHANNEL` (`0`, `false`, `off`, or `no`) and a persisted `control-channel` of `"false"` (project-local, then global, default `"true"`) do the same. Children then use multiplexer input and artifact polling.
 
 Telemetry precedence is explicit: environment opt-outs and the
 presence-only `--no-subagentura-telemetry` flag are evaluated first and cannot
@@ -1059,6 +1072,27 @@ so old private files can remain after a replacement session starts.
 
 Lists tracked interactive sub-agents, attach/select commands, and session paths. It intentionally does **not** capture pane output to avoid consuming model context.
 
+While the [control channel](#interactive-control-channel) is enabled, each
+child also has an advisory `live` object. It is not lifecycle or completion
+authority; artifacts and pane liveness remain the source of truth.
+
+- `channel` — whether the parent is connected, the endpoint `instanceId`, and
+  the last connection failure reason.
+- `session` — the child's own view when it answers: `sessionLive`, `isIdle`,
+  `hasPendingMessages`, `compacting`, and `activeTurnId`. `sessionLive: false`
+  means the child is reloading or starting, and the other fields are
+  placeholders. `unavailable` gives the reason when the child could not be
+  asked.
+- `recentCommands` — up to 8 channel commands sent in the last 10 minutes, each
+  with its `key`, `op`, `mode`, what the send returned (`sent`), and the
+  child's current record (`outcome`): `pending`, `handed_off`, `failed` (with
+  `code`), `unconfirmed`, `unknown`, `other_instance` (the child's endpoint
+  restarted since the send), or `not_checked` (the child could not be asked).
+
+The child is asked only when a connection is open or a recent command exists.
+Recent commands are kept in parent memory and are lost when the parent reloads.
+With the channel disabled, the status output has no `live` field.
+
 Parameters:
 
 - `jobId` — optional interactive sub-agent id; omit it to list all tracked sessions
@@ -1078,29 +1112,154 @@ Parameters:
 
 #### `send_interactive_subagent_message`
 
-Sends a follow-up prompt to a running or idle interactive sub-agent by id. The
-message is delivered into the child's existing REPL via the sub-agent's mux
-backend (tmux send-keys or zellij write-chars + write 13), so the child's model
-context is preserved — this is a true follow-up turn, not a fresh spawn.
+Sends a follow-up prompt to a running or idle interactive sub-agent by id, or
+aborts its current turn. The child's model context is preserved — this is a
+true follow-up turn, not a fresh spawn.
+
+When the child has a [control channel](#interactive-control-channel), the
+message reaches the child's Pi as a user message (`details.delivery:
+"channel"`). The text is literal: a leading `/` or `!` is not run as a command.
+Without a usable channel, the message is typed into the child's pane through
+its mux backend, followed by Enter (`details.delivery: "mux"`, with
+`details.fallbackReason`); the child's editor then interprets a leading `/` or
+`!`. The tool types into the pane only when the channel wrote nothing. Once a
+channel command may have reached the child, the tool never types the same
+message, and it never types into a child that was cancelled, exited, or removed
+while the channel was trying.
+
+The parameters, result fields, and statuses below apply whether or not the
+channel is enabled. Disabling it restores the typed delivery path for `auto`
+and `steer`, not the earlier result shape.
+
+Delivery modes:
+
+- `auto` (default) and `steer` — a running child receives the message after its
+  current tool calls; an idle child starts a new turn. The two modes behave the
+  same today.
+- `follow_up` — the message waits until the child finishes its current work.
+  This mode needs the control channel. Without one the tool returns
+  `channel_required` and sends nothing.
+
+`abort: true` aborts the child's current turn through the control channel. Omit
+`message` and `mode`. The abort applies only while the turn in `ifTurnId` is
+active; `ifTurnId` defaults to the last turn the parent observed. Without
+either, the tool returns `turn_required` and sends nothing. A turn that does not
+match returns `rejected` with code `precondition_failed`. Aborting also fails
+any messages the child had queued but not yet received. Without a channel, an
+abort returns `channel_required`. A running workflow-owned child cannot be
+aborted; cancel its workflow instead.
+
+Each call uses one random command key (`details.commandKey`). The client
+retries that key only against the same child endpoint, and the child hands
+each key to Pi at most once. This is not end-to-end exactly-once delivery: a
+new call is a new command, even with the same text.
+
+Results:
+
+- `sent` — the message was delivered. For a channel delivery, `details.ack` is
+  `accepted` or `duplicate`, and `details.startedTurn` says whether it started a
+  new child turn.
+- `deferred` — the child queued the message behind another message or a
+  compaction, and no final outcome arrived within 15 seconds. The child settles
+  a queued message within 70 seconds (a 60-second hold plus a 10-second
+  confirmation). Do not resend; check
+  `get_interactive_subagent_status` (`live.recentCommands`, matched by
+  `details.commandKey`).
+- `unconfirmed` — a channel command may or may not have reached the child
+  (`details.reason`: `timeout`, `disconnected`, `instance_changed`,
+  `child_unconfirmed`, or `error`). Do not resend. Check
+  `live.recentCommands` for the key, or read the child's artifact; a result
+  with reason `error` has no recorded key, so check the artifact. Completion
+  bookkeeping still runs as if the message was delivered.
+- `rejected` — the child refused the command (`details.code`), for example
+  `not_ready` while it reloads, `aborted` when an abort superseded the message,
+  or `precondition_failed` for an abort.
+- `aborted` — the current turn was aborted; the child stays open.
+- `channel_required`, `turn_required`, `invalid_request` — nothing was sent or
+  typed.
+- `send_failed` — the mux rejected the typed fallback.
+- `cancelled` or `not_live` — the child was cancelled or removed while sending;
+  nothing was delivered.
+
+`details` also carries `mode`, `delivery`, `ack`, `startedTurn`,
+`fallbackReason`, `reason`, `code`, and `ifTurnId` when they apply.
 
 Every persisted user entry produces a distinct artifact turn and immutable
-completion snapshot. An idle follow-up resets future delivery to independent
-`each`. A source can satisfy a completion group only once, so later turns from
-that source/group are also delivered independently as `each`, even when steering
+completion snapshot. A follow-up that starts a new child turn resets future
+delivery to independent `each`. For a channel delivery, the child reports
+whether its message started a turn; for a typed or unconfirmed message, the
+parent's last observed `idle` status decides. When the child reports a new turn
+that the parent last saw running, the tool first polls the child's artifact,
+so the earlier turn's completion keeps the policy and group it ran with. A
+`deferred` message to a child the parent saw running does not reset at once:
+the next status call or poll tick that sees the child hand it off as a new turn
+applies the reset, with the same poll first. A queued turn that finishes before
+that check is delivered under the prior policy. A
+source can satisfy a completion group only once, so later turns from that
+source/group are also delivered independently as `each`, even when steering
 retained the active turn's persisted group metadata.
 
-Workflow-owned children reject follow-ups until the workflow has consumed the
-current result and the pane is idle. The first successful follow-up then promotes
-the pane to standalone. The child calls `cli.mjs done 0` again when finished.
+Workflow-owned children reject follow-ups and aborts until the workflow has
+consumed the current result and the pane is idle. The first successful
+follow-up then promotes the pane to standalone. The child calls `cli.mjs done 0`
+again when finished.
 
 The tool refuses to send if the sub-agent is not registered, is neither `running`
-nor `idle`, remains workflow-owned, or the mux rejects the send call. Each failure
-returns a structured `isError: true` result.
+nor `idle`, remains workflow-owned, or the mux rejects the typed fallback. Each
+failure returns a structured `isError: true` result; `deferred` and
+`unconfirmed` are not errors.
 
 Parameters:
 
 - `id` — required sub-agent id
-- `message` — required follow-up prompt text
+- `message` — follow-up prompt text (non-empty, at most 64 KiB); omit only with
+  `abort`
+- `mode` — optional `auto` (default), `steer`, or `follow_up`
+- `abort` — optional; `true` aborts the current turn instead of sending a
+  message
+- `ifTurnId` — optional with `abort`; the child turn that must be active
+
+#### Interactive control channel
+
+Each interactive child can host a private control channel for its parent. The
+parent uses it to hand follow-ups to the child's Pi, abort a turn, and read the
+child's live state. The child uses it to tell the parent that new artifact
+events exist, so the parent polls sooner than its five-second interval.
+
+- **Local only.** The child listens on a Unix socket in a private (0700)
+  directory: `$XDG_RUNTIME_DIR/pi-subagentura`, otherwise `<tmpdir>/pisa-<uid>`,
+  otherwise `/tmp/pisa-<uid>`. The child advertises the socket in
+  `<artifactDir>/channel.json`. There is no network listener.
+- **Per-child key.** The parent issues a 32-byte key for each child at launch.
+  The parent keeps its copy in a private `.control-channel-keys` directory
+  beside the child's `artifacts` directory. The child receives its copy only
+  through its one-use artifact ownership bootstrap, never through the
+  environment, command line, or launch script. Both sides prove the key before
+  the parent sends a command. See [artifact ownership](docs/ownership.md#control-channel-credentials)
+  for the trust scope.
+- **Not authoritative.** Artifacts remain the source of truth for turns,
+  completions, and output, and the multiplexer remains the source of truth for
+  pane liveness. A channel message only asks the parent to poll the artifacts.
+- **Survives reloads.** The parent reconnects to surviving children after a
+  reload, resume, or restart. A child keeps its endpoint across its own
+  `/reload`.
+- **Falls back.** Children without a channel (older children, unsupported
+  platforms such as Windows, a disabled setting, or a channel failure) receive
+  auto and steer follow-ups as typed input. Artifact polling continues as
+  before. Channel failures are written only to the debug log; an
+  `unconfirmed` send result is the one user-visible exception.
+
+The channel is on by default. Disable it with the `control-channel` setting,
+`PI_SUBAGENTURA_CONTROL_CHANNEL=0`, or `--no-subagentura-control-channel`; see
+[Extension settings](#extension-settings). A disabled channel issues no key and
+opens no endpoint, auto and steer follow-ups are typed into the pane exactly as
+before the channel existed, and `get_interactive_subagent_status` has no `live`
+field. The send tool's parameters, result fields, and statuses and the
+telemetry schema v11 `transport` dimension apply in every mode: with the
+channel disabled, a typed send reports `delivery: "mux"` with `fallbackReason:
+"disabled"` and telemetry `transport: "mux"`, and `follow_up` or `abort`
+returns `channel_required`. See [architecture §6.6](architecture.md#66-control-channel) for the
+protocol, timeouts, and known limits.
 
 #### `list_subagent_artifacts`
 
@@ -1346,6 +1505,14 @@ Logging tests explicitly opt into temporary test-owned destinations; see
 [test isolation](docs/interactive-subagent-test-isolation.md#vitest-worker-quarantine).
 
 Unknown interactive mux liveness probes also write one `interactive_mux_probe_unknown` event per tracked pane per outage. Herdr includes the closed `failureReason` values `timeout`, `command_error`, or `malformed_response`; the event omits pane and session identifiers, raw errors, and command output. This local diagnostic is separate from anonymous telemetry; see the [telemetry reference](docs/telemetry.md) for runtime-failure attribution. Probe timeout and polling behavior are unchanged.
+
+Control-channel diagnostics use `control_channel_*` events, for example
+`control_channel_fallback` with the reason a follow-up was typed into the pane,
+`control_channel_connect_failed` with a closed `code`, and
+`control_channel_command` with the operation, outcome, and latency. Parent
+events are written by the parent's logger; endpoint events such as
+`control_channel_listen` and `control_channel_listen_failed` are written by the
+child's. They never include message text, keys, nonces, or MACs.
 
 ```bash
 mkdir -p .pi-debug

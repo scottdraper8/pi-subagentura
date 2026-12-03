@@ -6,6 +6,7 @@ keywords:
     artifact identity,
     child processes,
     completions,
+    control channel,
     troubleshooting,
   ]
 ---
@@ -42,6 +43,42 @@ bootstrap expires, the current child can continue to use its own artifact, but i
 cannot recursively spawn interactive children until it starts with valid lineage
 context.
 
+## Control channel credentials
+
+The control channel between a parent and an interactive child uses a separate
+32-byte key for each child. The parent creates it at launch, only when the
+channel is enabled on a supported platform.
+
+- **Parent copy.** The parent writes its copy to a private
+  `.control-channel-keys` directory beside the child's `artifacts` directory.
+  The directory is mode 0700 and must be a real directory owned by the current
+  user; the key file is created exclusively, without following links, with
+  mode 0600. It sits outside the child's `ARTIFACT_DIR`.
+- **Child copy.** The child's copy travels only inside the one-use artifact
+  credential described above. The child claims the credential, keeps the key in
+  process memory, and removes the credential file. The key is never placed in
+  the environment, on the command line, in the launch script, in
+  `.pi/subagentura-state.json`, or in logs. A nested Pi process that inherits
+  `ARTIFACT_DIR` has no key and opens no endpoint.
+- **Proof on every connection.** The child listens on a Unix socket in a
+  private 0700 runtime directory and advertises it in `channel.json`. Both
+  sides prove the key with HMAC-SHA256 over fresh nonces before the parent
+  sends a command. A process without the key cannot pose as either side, and a
+  stale or reused socket path fails the proof. On macOS and BSD, the directory
+  permissions, not the socket's own mode, keep other users out.
+- **Lifetime.** The parent removes its copy when a launch fails, when the child
+  is cancelled, and when artifact cleanup removes the child's directory. It
+  keeps the copy when a parent reload or resume removes the child from the live
+  registry, so the next parent session can reconnect to a child that is still
+  running. A key that cannot be written does not fail the launch; that child
+  runs without a channel.
+
+The trust scope is the current user. The key, the socket, and the descriptor
+protect against other users and against accidental cross-talk between
+children, parents, and stale endpoints. They do not protect against malicious
+code running as the same user, which can read the parent's key file, connect
+to the socket, or replace files in the artifact and runtime directories.
+
 ## Investigate a suspicious completion
 
 1. In the parent session, identify the interactive child with the status and
@@ -61,7 +98,8 @@ lifecycle issue. Do not infer a model failure from an empty snapshot alone.
 
 The one-use credential prevents accidental environment inheritance. It is not an
 OS security boundary against malicious code running as the same user. Such code
-can already access the user's files and multiplexer.
+can already access the user's files and multiplexer. The same limit applies to
+the control channel key.
 
 A crash during the atomic claim can leave a claim file. Cleanup preserves it while
 the recorded owner process is alive. If that process exits after the first cleanup

@@ -244,6 +244,9 @@ export class TerminalHarness {
     this.scenario = scenario;
     this.keep = keep;
     this.root = mkdtempSync(join(tmpdir(), "pi-subagentura-terminal-e2e-"));
+    // Short enough for the control-channel socket path budget on macOS; the
+    // network guard admits channel sockets only inside this directory.
+    this.runtimeRoot = mkdtempSync("/tmp/pisa-e2e-");
     this.workspace = join(this.root, "workspace");
     this.home = join(this.root, "home");
     this.agentDir = join(this.root, "agent");
@@ -319,6 +322,11 @@ export class TerminalHarness {
       SUBAGENTURA_E2E_GATE_DIR: this.gates,
       SUBAGENTURA_E2E_LOG: this.providerLog,
       SUBAGENTURA_E2E_NETWORK_LOG: this.networkLog,
+      XDG_RUNTIME_DIR: this.runtimeRoot,
+      SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR: join(
+        this.runtimeRoot,
+        "pi-subagentura",
+      ),
       SUBAGENTURA_E2E_REPO: REPO,
       SUBAGENTURA_E2E_API_KEY: "subagentura-e2e-test-key",
       SUBAGENTURA_E2E_REAL_PI: resolvePi(),
@@ -720,7 +728,10 @@ export class TerminalHarness {
         /* server may already be gone during emergency cleanup */
       }
     }
-    if (!this.keep) rmSync(this.root, { recursive: true, force: true });
+    if (!this.keep) {
+      rmSync(this.root, { recursive: true, force: true });
+      rmSync(this.runtimeRoot, { recursive: true, force: true });
+    }
     this.started = false;
     this.serverOwned = false;
     activeHarnesses.delete(this);
@@ -765,7 +776,10 @@ export class TerminalHarness {
     } catch {
       /* no server/session is the expected teardown state */
     }
-    if (!this.keep) rmSync(this.root, { recursive: true, force: true });
+    if (!this.keep) {
+      rmSync(this.root, { recursive: true, force: true });
+      rmSync(this.runtimeRoot, { recursive: true, force: true });
+    }
     this.started = false;
     this.serverOwned = false;
     activeHarnesses.delete(this);

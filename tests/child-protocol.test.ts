@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifactPath, readEvents } from "../src/artifact";
-import { readActiveTurn, registerChildProtocol } from "../src/child-protocol";
+import {
+  readActiveTurn,
+  registerChildProtocol,
+  type ChildProtocolHooks,
+} from "../src/child-protocol";
 import {
   acquireRuntimeChildArtifactOwnership,
   CHILD_ARTIFACT_BOOTSTRAP_ENV,
@@ -11,7 +15,7 @@ import {
   writeChildArtifactBootstrap,
 } from "../src/child-artifact-ownership";
 
-function registerHandlers() {
+function registerHandlers(hooks?: ChildProtocolHooks) {
   const artifactDir = process.env.ARTIFACT_DIR;
   if (!artifactDir) {
     throw new Error("PI_SUBAGENTURA_CHILD requires ARTIFACT_DIR");
@@ -24,7 +28,7 @@ function registerHandlers() {
   const pi = {
     on: vi.fn((name: string, handler: Function) => handlers.set(name, handler)),
   };
-  registerChildProtocol(pi as any, ownership);
+  registerChildProtocol(pi as any, ownership, hooks);
   return handlers;
 }
 
@@ -107,6 +111,86 @@ describe("child protocol lifecycle", () => {
       source: "agent_settled",
     });
     expect(events.at(-1)).not.toHaveProperty("agentStopReason");
+  });
+
+  it("reports each append after its bytes are written", async () => {
+    const art = () => artifactPath(root, "child");
+    const appended: { kind: string; events: number }[] = [];
+    const handlers = registerHandlers({
+      onArtifactAppended: (kind) =>
+        appended.push({ kind, events: readEvents(art()).length }),
+    });
+    let entries: any[] = [];
+    const ctx = {
+      model: { provider: "subagentura-faux", id: "faux-model" },
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({
+          ok: false,
+          error: "No API key found",
+        }),
+      },
+      sessionManager: { getEntries: () => entries },
+    };
+
+    await handlers.get("session_start")!({ reason: "startup" }, ctx);
+    handlers.get("before_agent_start")!({}, ctx);
+    entries = [{ id: "user-1", type: "message", message: { role: "user" } }];
+    handlers.get("turn_start")!({ timestamp: 100 }, ctx);
+    handlers.get("tool_execution_start")!(
+      { toolName: "bash", toolCallId: "tool-1" },
+      ctx,
+    );
+    handlers.get("tool_execution_end")!(
+      { toolName: "bash", toolCallId: "tool-1" },
+      ctx,
+    );
+    handlers.get("agent_end")!(
+      { messages: [{ role: "assistant", stopReason: "stop" }] },
+      ctx,
+    );
+    handlers.get("agent_settled")!({}, ctx);
+    // A second settle appends nothing but still reports a completion.
+    handlers.get("agent_settled")!({}, ctx);
+
+    expect(appended).toEqual([
+      { kind: "completion", events: 1 },
+      { kind: "turn_started", events: 2 },
+      { kind: "activity", events: 3 },
+      { kind: "activity", events: 4 },
+      { kind: "completion", events: 5 },
+      { kind: "completion", events: 5 },
+    ]);
+  });
+
+  it("reports agent_settled even when the turn cannot be bound", () => {
+    const kinds: string[] = [];
+    const handlers = registerHandlers({
+      onArtifactAppended: (kind) => kinds.push(kind),
+    });
+
+    handlers.get("agent_settled")!({}, { sessionManager: {} });
+
+    expect(kinds).toEqual(["completion"]);
+  });
+
+  it("keeps recording when the append hook throws", () => {
+    const handlers = registerHandlers({
+      onArtifactAppended: () => {
+        throw new Error("bell failed");
+      },
+    });
+    const entries = [
+      { id: "user-1", type: "message", message: { role: "user" } },
+    ];
+    const ctx = { sessionManager: { getEntries: () => entries } };
+
+    handlers.get("before_agent_start")!({}, { sessionManager: {} });
+    handlers.get("turn_start")!({ timestamp: 100 }, ctx);
+    handlers.get("agent_settled")!({}, ctx);
+
+    expect(
+      readEvents(artifactPath(root, "child")).map((event) => event.type),
+    ).toEqual(["turn_started", "completion"]);
   });
 
   it.each(["agent_settled", "session_shutdown", "before_agent_start"])(

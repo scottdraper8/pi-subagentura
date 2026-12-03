@@ -54,6 +54,11 @@ import {
   type InteractiveSubagentPersistedStateV2,
   type SubagentEvent,
 } from "../src/artifact";
+import {
+  defaultChannelKeyDirectory,
+  writeChannelKey,
+} from "../src/control-channel-paths";
+import { newChannelKey } from "../src/control-channel-protocol";
 
 function makeTmp(): string {
   return mkdtempSync(join(tmpdir(), "pi-subagentura-artifact-"));
@@ -983,6 +988,54 @@ describe("artifact", () => {
         true,
       );
       expect(existsSync(staleArt.dir)).toBe(false);
+    });
+
+    it("removes the parent channel key with an expired artifact only", () => {
+      const realSessionRoot = join(root, "real-sessions");
+      const label = join(realSessionRoot, "project-c-789");
+      const linkedRoot = join(root, "linked-sessions");
+      mkdirSync(label, { recursive: true });
+      symlinkSync(realSessionRoot, linkedRoot, "dir");
+      const uid = process.getuid!();
+      const arts = ["stale", "active", "dry"].map((id) => {
+        // Launch writes the key under the caller's spelling of the path.
+        const art = artifactPath(
+          join(linkedRoot, "project-c-789", "artifacts"),
+          id,
+        );
+        ensureArtifactDir(art);
+        writeOutput(art, "result");
+        const keyDir = defaultChannelKeyDirectory(art.dir);
+        if (!keyDir.ok) throw new Error(keyDir.reason);
+        const keyPath = writeChannelKey(
+          keyDir.dir,
+          art.dir,
+          newChannelKey(),
+          uid,
+        );
+        return { art, keyPath };
+      });
+      const futureNow = Date.now() + 1_000_000;
+
+      const dry = cleanupOldArtifacts(linkedRoot, 100_000, {
+        now: futureNow,
+        dryRun: true,
+      });
+      expect(dry.removed).toBe(3);
+      expect(arts.every(({ keyPath }) => existsSync(keyPath))).toBe(true);
+
+      const result = cleanupOldArtifacts(linkedRoot, 100_000, {
+        activeIds: new Set(["active"]),
+        now: futureNow,
+      });
+
+      expect(result.errors).toEqual([]);
+      expect(result.removed).toBe(2);
+      expect(existsSync(arts[0]!.keyPath)).toBe(false);
+      expect(existsSync(arts[1]!.keyPath)).toBe(true);
+      expect(existsSync(arts[2]!.keyPath)).toBe(false);
+      // The key directory is never mistaken for an artifact.
+      expect(existsSync(join(label, ".control-channel-keys"))).toBe(true);
     });
 
     it("cleans root-level flat artifact dirs alongside nested cwdLabel artifacts", () => {

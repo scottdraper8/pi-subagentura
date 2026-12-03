@@ -46,10 +46,15 @@ The table below is abbreviated; see [architecture.md §13](./architecture.md#13-
 | `src/helpers.ts`                                                     | `startSubagentJob` primitive (in-process sub-agent runner), `resolveModel`, `formatUsage`, job registry and cleanup.                                                                                              |
 | `src/artifact.ts`                                                    | Protocol-v2 artifacts, immutable `outputs/<eventId>.md`, byte readers, and current state-v2 helpers.                                                                                                              |
 | `src/child-protocol.ts`                                              | Child Pi lifecycle hooks registered only after one-use artifact ownership validation.                                                                                                                             |
-| `src/child-artifact-ownership.ts`                                    | Parent-issued, mode-0600 one-use bootstrap credentials bound to a child artifact directory.                                                                                                                       |
+| `src/child-artifact-ownership.ts`                                    | Parent-issued, mode-0600 one-use bootstrap credentials bound to a child artifact directory; optionally carries the child's control-channel key.                                                                   |
 | `src/delivery.ts`                                                    | Bounded durable coordinated delivery queue and deterministic delivery IDs.                                                                                                                                        |
 | `src/completion-coordinator.ts`                                      | TUI-only completion entries, each/group barriers, manual consumption, human-priority manifest attachment, and parent continuation.                                                                                |
-| `src/interactive-tmux.ts`                                            | `InteractiveSubagentState` and registry, launch-script builder, mux backend dispatch (is-alive, send-keys, kill-pane).                                                                                            |
+| `src/interactive-tmux.ts`                                            | `InteractiveSubagentState` and registry, launch-script builder, control-channel key issuance, mux backend dispatch (is-alive, send-keys, kill-pane).                                                              |
+| `src/interactive-delivery.ts`                                        | Channel-first follow-up and abort delivery with the mux fallback rule, recent channel commands, and the advisory live status read.                                                                                |
+| `src/control-channel-protocol.ts`                                    | Pure control-channel wire protocol: message parsers, NDJSON codec, HMAC handshake proofs, version negotiation, and the command ledger.                                                                            |
+| `src/control-channel-paths.ts`                                       | Private runtime directory, socket naming and unlink checks, `channel.json` descriptor, and parent key file I/O.                                                                                                   |
+| `src/control-channel-endpoint.ts`                                    | Child-side channel endpoint: socket server, Pi hand-off and confirmation, compaction hold, bells, process-wide slot.                                                                                              |
+| `src/control-channel-client.ts`                                      | Parent-side channel client: discovery, authenticated connections, keyed retries, state queries, maintenance, bell-requested polls.                                                                                |
 | `src/multiplexer{,-contracts,-tmux,-zellij,-herdr,-rex,-wezterm}.ts` | Dependency-light mux contracts/helpers, pluggable tmux/Zellij/Herdr/Rex/WezTerm backends, and runtime backend selection.                                                                                          |
 | `src/usage.ts`                                                       | SDK-free usage normalization and aggregation primitives shared by workflow and Pi helpers.                                                                                                                        |
 | `src/subagent-artifact-cli.ts`                                       | Tiny `cli.mjs` wrapper called by the child: `cli.mjs done N` / `cli.mjs error "msg"`.                                                                                                                             |
@@ -92,6 +97,10 @@ Persisted settings use these precedence rules:
   (`4` for `--orchestratorv2 --split`). Explicit values, including `2` and `0`,
   override the split default.
 - `hide-agent-list`: global-only; any project-local value is ignored.
+- `control-channel`: project-local value, then global value, then the default
+  `"true"`. The presence-only `--no-subagentura-control-channel` flag and a
+  falsy `PI_SUBAGENTURA_CONTROL_CHANNEL` are kill switches evaluated first; a
+  truthy environment value cannot override a persisted `"false"`.
 
 Environment opt-outs and the `--no-subagentura-telemetry` negative launch flag
 are evaluated before persisted telemetry settings and cannot be overridden by a
@@ -134,6 +143,35 @@ turn's `done` is deduplicated against the prior turn and its output is lost.
 Snapshot writers must enforce `MAX_OUTPUT_SNAPSHOT_BYTES` before reading or
 copying child-controlled `output.md`. Oversized staging output records explicit
 `outputError` metadata and must never be loaded synchronously into the parent.
+
+### The control channel is an accelerator, not an authority
+
+Interactive follow-ups go through the child-hosted control channel first
+(`deliverInteractiveInput` in `src/interactive-delivery.ts`). The multiplexer
+fallback may run only when the client returns `not_sent`, meaning no command
+frame was written for that key. Any other result may have reached the child, so
+typing the text as well could deliver it twice. `follow_up` mode and aborts
+never fall back. Never fall back for a state that was cancelled, exited, or
+removed while the channel was trying.
+
+Bells from the child only request an ordinary owner-scoped poll through
+`requestArtifactPoll`. A bell never moves `eventByteCursor` or sets lifecycle
+status itself, and never replaces the five-second interval. Targeted ticks reuse the last
+full-tick liveness diagnostic; do not add mux probes to them. Rehydrate stays
+synchronous; reconnection happens afterward in `maintainControlChannels`.
+
+The child's key copy travels only in the one-use artifact bootstrap. Never put
+it in env, argv, the launch script, `.pi/subagentura-state.json`, or logs, and
+never log message text, nonces, or MACs. The parent's key file is removed on
+failed spawn, cancellation, and artifact TTL cleanup, but deliberately kept
+when a state leaves the registry on reload so the next owner can reconnect.
+
+The child acknowledges a message `accepted` only after its own `input` handler
+observes the hand-off. The guarantee is at most one hand-off per command key
+per child process, not end-to-end exactly-once. `unconfirmed` is a deliberate
+user-visible result: never resend or fall back after it. See
+[architecture.md §6.6](./architecture.md#66-control-channel) for the protocol,
+timeouts, and known limits.
 
 ### `extractJson` in `src/workflow-core.ts` is dependency-free on purpose
 
@@ -246,7 +284,9 @@ Child artifact lifecycle authority uses a separate mode-0600 one-use bootstrap,
 bound to the exact artifact directory. It does not expire by clock, so a delayed
 launch can still claim it. The launcher exports its path in
 `PI_SUBAGENTURA_ARTIFACT_BOOTSTRAP`; the child atomically claims and removes it
-before registering `child-protocol`. Cancellation and fresh transitions retire
+before registering `child-protocol`. The bootstrap also carries the child's copy
+of the control-channel key when the channel is enabled; that is the only path
+the key takes to the child. Cancellation and fresh transitions retire
 unclaimed credentials. Cleanup removes claim files only after their owner process
 has exited. If cleanup runs before exit, it preserves the claim for a later pass;
 the claimed filename cannot authorize hooks. `PI_SUBAGENTURA_CHILD=1` and
@@ -328,7 +368,9 @@ src/
   rehydrate.ts                     # restore persisted cursors, queues, and receipts
   helpers.ts                       # startSubagentJob, resolveModel, job registry
   artifact.ts                      # v2-only events, immutable outputs, current state schema
-  interactive-tmux.ts              # InteractiveSubagentState, registry, mux dispatch
+  interactive-tmux.ts              # InteractiveSubagentState, registry, key issuance, mux dispatch
+  interactive-delivery.ts          # channel-first follow-up delivery, aborts, live status
+  control-channel-{protocol,paths,endpoint,client}.ts # parent-child control channel
   multiplexer{,-contracts,-tmux,-zellij,-herdr,-rex,-wezterm}.ts # mux contracts/helpers and backends (tmux + Zellij + Herdr + Rex + WezTerm)
   subagent-artifact-cli.ts         # cli.mjs wrapper
   notifications.ts                 # shared output sanitization and completion classification

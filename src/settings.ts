@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -22,6 +23,8 @@ export const HIDE_AGENT_LIST_FLAG = "subagentura-hide-agent-list";
 export const TELEMETRY_FLAG = "subagentura-telemetry";
 export const TELEMETRY_OPT_OUT_FLAG = "no-subagentura-telemetry";
 export const TELEMETRY_ENV = "PI_SUBAGENTURA_TELEMETRY";
+export const CONTROL_CHANNEL_OPT_OUT_FLAG = "no-subagentura-control-channel";
+export const CONTROL_CHANNEL_ENV = "PI_SUBAGENTURA_CONTROL_CHANNEL";
 export const DEFAULT_ORCHESTRATOR_V2_MAX_DEPTH = 2;
 export const DEFAULT_SPLIT_MAX_DEPTH = 4;
 const MAX_CONFIGURED_DEPTH = 64;
@@ -30,6 +33,7 @@ const SETTINGS_FILE_NAME = "settings-extensions.json";
 const MAX_DEPTH_SETTING = "max-depth";
 const HIDE_AGENT_LIST_SETTING = "hide-agent-list";
 const TELEMETRY_SETTING = "telemetry";
+const CONTROL_CHANNEL_SETTING = "control-channel";
 const REDACTED_TELEMETRY_VALUE = "<redacted invalid telemetry value>";
 const REDACTED_HIDE_AGENT_LIST_VALUE =
   "<redacted invalid hide-agent-list value>";
@@ -52,6 +56,15 @@ const TELEMETRY_DEFINITION = {
   label: "Telemetry",
   description:
     "Send anonymous session-level product analytics (project-local value overrides global value)",
+  defaultValue: "true",
+  values: ["false", "true"],
+} satisfies SettingDefinition;
+
+const CONTROL_CHANNEL_DEFINITION = {
+  id: CONTROL_CHANNEL_SETTING,
+  label: "Control channel",
+  description:
+    "Use the authenticated local control channel for interactive sub-agents (project-local value overrides global value)",
   defaultValue: "true",
   values: ["false", "true"],
 } satisfies SettingDefinition;
@@ -97,6 +110,11 @@ export function registerExtensionSettings(pi: ExtensionAPI): void {
     description: "Disable anonymous session-level product analytics",
     type: "boolean",
   });
+  pi.registerFlag(CONTROL_CHANNEL_OPT_OUT_FLAG, {
+    description:
+      "Disable the interactive sub-agent control channel; children use multiplexer input and artifact polling",
+    type: "boolean",
+  });
 }
 
 export function emitExtensionSettingsRegistration(pi: ExtensionAPI): void {
@@ -108,6 +126,7 @@ export function emitExtensionSettingsRegistration(pi: ExtensionAPI): void {
         MAX_DEPTH_DEFINITION,
         HIDE_AGENT_LIST_DEFINITION,
         TELEMETRY_DEFINITION,
+        CONTROL_CHANNEL_DEFINITION,
       ],
     });
   }
@@ -606,4 +625,105 @@ export function isTelemetryEnabled(
     onInvalidSetting,
   );
   return persistedTelemetryEnabled && readFlag(pi, TELEMETRY_FLAG) !== false;
+}
+
+export type ControlChannelSettingSource =
+  | "flag"
+  | "env"
+  | "local"
+  | "global"
+  | "default";
+
+export interface ControlChannelResolution {
+  readonly enabled: boolean;
+  readonly source: ControlChannelSettingSource;
+}
+
+/**
+ * Resolve whether the parent may use the interactive control channel. The
+ * presence-only flag and a falsy `PI_SUBAGENTURA_CONTROL_CHANNEL` are kill
+ * switches evaluated first; like the telemetry product switch, a truthy
+ * environment value is no decision and cannot override a persisted `"false"`.
+ * Persisted values resolve project-local, then global, then `"true"`.
+ */
+export function resolveControlChannelSetting(
+  pi: ExtensionAPI,
+  storageOptions: SettingStorageOptions = {},
+  onInvalidSetting?: InvalidSettingReporter,
+): ControlChannelResolution {
+  if (readFlag(pi, CONTROL_CHANNEL_OPT_OUT_FLAG) === true) {
+    return { enabled: false, source: "flag" };
+  }
+  const envSwitch = envSwitchValue(CONTROL_CHANNEL_ENV);
+  if (envSwitch !== undefined && PERMISSIVE_FALSY_VALUES.has(envSwitch)) {
+    return { enabled: false, source: "env" };
+  }
+  return readPersistedControlChannel(storageOptions, onInvalidSetting);
+}
+
+/**
+ * Non-throwing read for the 5 s maintenance pass. An unexpected failure keeps
+ * today's behavior (multiplexer input plus polling) rather than escaping into
+ * the interval.
+ */
+export function isControlChannelEnabled(
+  pi: ExtensionAPI,
+  storageOptions: SettingStorageOptions = {},
+): boolean {
+  try {
+    return resolveControlChannelSetting(pi, storageOptions).enabled;
+  } catch (error) {
+    debugLog("warn", "extension_setting_read_failed", {
+      setting: CONTROL_CHANNEL_SETTING,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+/**
+ * Digest of the invalid control-channel value last reported for each settings
+ * file. The setting is read on every 5 s maintenance pass, so an unchanged
+ * invalid value is reported once; a digest keeps the value itself out of
+ * memory.
+ */
+const reportedInvalidControlChannel = new Map<string, string>();
+
+function invalidValueDigest(raw: unknown): string {
+  return createHash("sha256")
+    .update(`${typeof raw}:${JSON.stringify(raw) ?? ""}`)
+    .digest("hex");
+}
+
+function readPersistedControlChannel(
+  storageOptions: SettingStorageOptions,
+  onInvalidSetting?: InvalidSettingReporter,
+): ControlChannelResolution {
+  const resolved = resolveStorageOptions(storageOptions);
+  const paths = settingsFilePaths(resolved);
+  for (const [index, path] of paths.entries()) {
+    const raw = readSettingsFile(
+      path,
+      CONTROL_CHANNEL_SETTING,
+      onInvalidSetting,
+    )?.[CONTROL_CHANNEL_SETTING];
+    if (raw === undefined || raw === "true" || raw === "false") {
+      reportedInvalidControlChannel.delete(path);
+    }
+    if (raw === undefined) continue;
+    if (raw === "true" || raw === "false") {
+      const source = index === paths.length - 1 ? "global" : "local";
+      return { enabled: raw === "true", source };
+    }
+    const digest = invalidValueDigest(raw);
+    if (reportedInvalidControlChannel.get(path) === digest) continue;
+    reportedInvalidControlChannel.set(path, digest);
+    reportInvalidPersistedSetting(
+      CONTROL_CHANNEL_SETTING,
+      "<redacted invalid control-channel value>",
+      'must be either "true" or "false"; ignoring this candidate',
+      onInvalidSetting,
+    );
+  }
+  return { enabled: true, source: "default" };
 }

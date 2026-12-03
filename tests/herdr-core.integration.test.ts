@@ -192,6 +192,9 @@ it.runIf(process.env.PI_SUBAGENTURA_HERDR_CORE_TEST === "1")(
       XDG_CONFIG_HOME: join(root, "config"),
       XDG_STATE_HOME: join(root, "state"),
       XDG_RUNTIME_DIR: root,
+      // The child's channel runtime dir under the short /tmp root above; the
+      // network guard admits channel sockets only there.
+      SUBAGENTURA_E2E_CONTROL_CHANNEL_DIR: join(root, "pi-subagentura"),
       PI_CODING_AGENT_DIR: agentDir,
       PI_CODING_AGENT_SESSION_DIR: sessions,
       PI_OFFLINE: "1",
