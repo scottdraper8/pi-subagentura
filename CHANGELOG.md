@@ -37,8 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Report the failed `ps` stage, rejection reason, and elapsed inspection time
-  when mux discovery cannot verify process ancestry on macOS or Linux.
 - Use telemetry schema v11, which adds the `subagent-layout` command to the
   operation allowlist. Preset ids and command arguments are not sent.
 - While a layout is active, describe the `subagent_interactive` `background`
@@ -47,6 +45,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redact Anthropic keys in their hyphenated form (`sk-ant-api03-…`) and whole
   PEM private key blocks, from the BEGIN line through the END line, in
   sanitized output.
+
+## [4.5.1] - 2026-12-02
+
+### Added
+
+- Report verified native pane ownership at Pi session start. This report does
+  not authorize a launch.
+
+### Changed
+
+- Report the failed `ps` stage, rejection reason, and elapsed inspection time
+  when mux discovery cannot verify process ancestry on macOS or Linux.
+
+### Fixed
+
+- Keep Pi responsive during automatic mux discovery and Herdr Core child
+  creation, including command submission.
+- Bound concurrent Herdr Core process ancestry probes.
 
 ## [4.5.0] - 2026-11-30
 
