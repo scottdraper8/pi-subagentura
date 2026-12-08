@@ -21,6 +21,7 @@ export const RECURSIVE_SPLIT_FLAG = "recursive-split";
 export const HIDE_AGENT_LIST_FLAG = "subagentura-hide-agent-list";
 export const TELEMETRY_FLAG = "subagentura-telemetry";
 export const TELEMETRY_OPT_OUT_FLAG = "no-subagentura-telemetry";
+export const LAYOUT_FLAG = "subagentura-layout";
 export const TELEMETRY_ENV = "PI_SUBAGENTURA_TELEMETRY";
 export const DEFAULT_ORCHESTRATOR_V2_MAX_DEPTH = 2;
 export const DEFAULT_SPLIT_MAX_DEPTH = 4;
@@ -56,6 +57,92 @@ const TELEMETRY_DEFINITION = {
   values: ["false", "true"],
 } satisfies SettingDefinition;
 
+export const LAYOUT_SETTING = "layout";
+export const LAYOUT_MAX_VISIBLE_SETTING = "layout-max-visible";
+export const LAYOUT_PLACEMENT_SETTING = "layout-placement";
+export const LAYOUT_RESTORE_SETTING = "layout-restore";
+export const LAYOUT_WORKFLOW_AGENTS_SETTING = "layout-workflow-agents";
+export const LAYOUT_VIEWERS_SETTING = "layout-viewers";
+export const LAYOUT_FOCUS_SETTING = "layout-focus";
+export const LAYOUT_PLACEMENT_VALUES = ["newest", "oldest"] as const;
+export const LAYOUT_RESTORE_VALUES = ["on-idle", "on-close", "never"] as const;
+export const LAYOUT_WORKFLOW_AGENTS_VALUES = ["off", "live", "viewer"] as const;
+export const LAYOUT_VIEWERS_VALUES = ["off", "in-process", "all"] as const;
+export const LAYOUT_FOCUS_VALUES = ["keep", "follow"] as const;
+/** Layout settings that a checked-in project file must not control. */
+export const GLOBAL_ONLY_LAYOUT_SETTINGS: ReadonlySet<string> = new Set([
+  LAYOUT_VIEWERS_SETTING,
+  LAYOUT_FOCUS_SETTING,
+]);
+/**
+ * Whether a project file must not select `value` for `setting`: the
+ * global-only settings, plus workflow-agent viewers, which open viewer panes
+ * like `layout-viewers` does.
+ */
+export function isGlobalOnlyLayoutValue(
+  setting: string,
+  value: unknown,
+): boolean {
+  return (
+    GLOBAL_ONLY_LAYOUT_SETTINGS.has(setting) ||
+    (setting === LAYOUT_WORKFLOW_AGENTS_SETTING && value === "viewer")
+  );
+}
+const LAYOUT_SETTING_DEFINITIONS = [
+  {
+    id: LAYOUT_SETTING,
+    label: "Sub-agent layout",
+    description:
+      "Layout preset id for sub-agent panes, or off (built-ins: main-stack, grid, focus, bottom-strip)",
+    defaultValue: "off",
+  },
+  {
+    id: LAYOUT_MAX_VISIBLE_SETTING,
+    label: "Layout visible agents",
+    description:
+      "Maximum agents visible in the layout (1-12); empty uses the preset's maximum",
+    defaultValue: "",
+  },
+  {
+    id: LAYOUT_PLACEMENT_SETTING,
+    label: "Layout placement",
+    description: "Which agents win visible slots when priorities tie",
+    defaultValue: "newest",
+    values: [...LAYOUT_PLACEMENT_VALUES],
+  },
+  {
+    id: LAYOUT_RESTORE_SETTING,
+    label: "Layout restore",
+    description: "When to restore the original pane arrangement",
+    defaultValue: "on-idle",
+    values: [...LAYOUT_RESTORE_VALUES],
+  },
+  {
+    id: LAYOUT_WORKFLOW_AGENTS_SETTING,
+    label: "Layout workflow agents",
+    description:
+      "Whether workflow agents appear in the layout (viewer is global only)",
+    defaultValue: "off",
+    values: [...LAYOUT_WORKFLOW_AGENTS_VALUES],
+  },
+  {
+    id: LAYOUT_VIEWERS_SETTING,
+    label: "Layout viewers",
+    description:
+      "Read-only viewer panes for agents without a pane (global only; ignored by /extension-settings-local)",
+    defaultValue: "off",
+    values: [...LAYOUT_VIEWERS_VALUES],
+  },
+  {
+    id: LAYOUT_FOCUS_SETTING,
+    label: "Layout focus",
+    description:
+      "Whether an explicit promote moves focus (global only; ignored by /extension-settings-local)",
+    defaultValue: "keep",
+    values: [...LAYOUT_FOCUS_VALUES],
+  },
+] satisfies SettingDefinition[];
+
 export interface ExtensionSettings {
   maxDepth: number;
   hideAgentList: boolean;
@@ -87,6 +174,11 @@ export function registerExtensionSettings(pi: ExtensionAPI): void {
     type: "boolean",
     default: false,
   });
+  pi.registerFlag(LAYOUT_FLAG, {
+    description:
+      "Use a sub-agent layout preset id, or off, for this run; a malformed value or an unknown preset id turns layouts off for the run, with a warning at session start",
+    type: "string",
+  });
   emitExtensionSettingsRegistration(pi);
   pi.registerFlag(TELEMETRY_FLAG, {
     description: "Send anonymous session-level product analytics",
@@ -108,6 +200,7 @@ export function emitExtensionSettingsRegistration(pi: ExtensionAPI): void {
         MAX_DEPTH_DEFINITION,
         HIDE_AGENT_LIST_DEFINITION,
         TELEMETRY_DEFINITION,
+        ...LAYOUT_SETTING_DEFINITIONS,
       ],
     });
   }
@@ -185,7 +278,7 @@ function readBooleanFlag(pi: ExtensionAPI, name: string): boolean {
   return true;
 }
 
-function readFlag(pi: ExtensionAPI, name: string): unknown {
+export function readFlag(pi: ExtensionAPI, name: string): unknown {
   const getFlag = (pi as Partial<ExtensionAPI>).getFlag;
   if (typeof getFlag !== "function") return undefined;
   return getFlag.call(pi, name);
@@ -402,15 +495,63 @@ function parseTelemetryValue(
   return undefined;
 }
 
-function settingsFilePaths(storageOptions: SettingStorageOptions): string[] {
-  const globalPath = join(
-    storageOptions.agentDir ?? getAgentDir(),
-    SETTINGS_FILE_NAME,
-  );
-  if (storageOptions.scope === "global" || storageOptions.cwd === undefined) {
-    return [globalPath];
+export type PersistedSettingScope = "project" | "global";
+
+export interface ScopedPath {
+  readonly scope: PersistedSettingScope;
+  readonly path: string;
+}
+
+/**
+ * Files named `fileName` in precedence order: the project `.pi` directory of
+ * an authoritative cwd, then the global agent directory. Without an
+ * authoritative cwd only the global file is listed.
+ */
+export function scopedSettingsPaths(
+  storageOptions: SettingStorageOptions,
+  fileName: string,
+): ScopedPath[] {
+  const resolved = resolveStorageOptions(storageOptions);
+  const global: ScopedPath = {
+    scope: "global",
+    path: join(resolved.agentDir ?? getAgentDir(), fileName),
+  };
+  if (resolved.scope === "global" || resolved.cwd === undefined) {
+    return [global];
   }
-  return [join(storageOptions.cwd, ".pi", SETTINGS_FILE_NAME), globalPath];
+  return [
+    { scope: "project", path: join(resolved.cwd, ".pi", fileName) },
+    global,
+  ];
+}
+
+function settingsFilePaths(storageOptions: SettingStorageOptions): string[] {
+  return scopedSettingsPaths(storageOptions, SETTINGS_FILE_NAME).map(
+    (entry) => entry.path,
+  );
+}
+
+export interface PersistedSettingsScope {
+  readonly scope: PersistedSettingScope;
+  readonly settings: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * This extension's settings object from each settings file, in precedence
+ * order. Unreadable or malformed files are reported against `setting` without
+ * their contents and skipped; missing files read as empty.
+ */
+export function readPersistedSettingScopes(
+  storageOptions: SettingStorageOptions,
+  setting: string,
+  onInvalidSetting?: InvalidSettingReporter,
+): PersistedSettingsScope[] {
+  return scopedSettingsPaths(storageOptions, SETTINGS_FILE_NAME).flatMap(
+    ({ scope, path }) => {
+      const settings = readSettingsFile(path, setting, onInvalidSetting);
+      return settings === undefined ? [] : [{ scope, settings }];
+    },
+  );
 }
 
 /**
@@ -512,7 +653,7 @@ function validateSettingsFile(
   return { valid: true, telemetry: "invalid" };
 }
 
-function reportInvalidPersistedSetting(
+export function reportInvalidPersistedSetting(
   setting: string,
   value: unknown,
   detail: string,

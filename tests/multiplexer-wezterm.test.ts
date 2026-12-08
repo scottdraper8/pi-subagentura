@@ -115,3 +115,150 @@ describe("WezTermMultiplexer", () => {
     ).toBe(true);
   });
 });
+
+describe("WezTermMultiplexer layout placement", () => {
+  async function capture(): Promise<{
+    calls: string[][];
+    mux: import("../src/multiplexer-wezterm").WezTermMultiplexer;
+  }> {
+    const calls: string[][] = [];
+    vi.resetModules();
+    vi.doMock("node:child_process", () => ({
+      execFileSync: (_file: string, args: string[]) => {
+        calls.push(args);
+        if (args.includes("list"))
+          return JSON.stringify([{ pane_id: Number(childPane), tab_id: 3 }]);
+        return args.includes("spawn") || args.includes("split-pane")
+          ? `${childPane}\n`
+          : "";
+      },
+      execFile: () => ({ stdin: { end: () => {} } }),
+    }));
+    const { WezTermMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-wezterm")
+    >("../src/multiplexer-wezterm");
+    return { calls, mux: new WezTermMultiplexer() };
+  }
+
+  const context = {
+    kind: "attached",
+    mux: "wezterm",
+    paneId: parentPane,
+    server: socket,
+  } as const;
+  const tail = ["--cwd", "/tmp", "--", "bash", "--noprofile", "--norc", "-i"];
+  const cli = ["cli", "--no-auto-start"];
+
+  it("keeps today's argv without a hint or with a default hint", async () => {
+    const { calls, mux } = await capture();
+    for (const placement of [undefined, { kind: "default" } as const]) {
+      for (const background of [false, true]) {
+        mux.createPane({
+          context,
+          name: "probe",
+          cwd: "/tmp",
+          background,
+          ...(placement === undefined ? {} : { placement }),
+        });
+      }
+    }
+    const creates = calls.filter((args) => !args.includes("list"));
+    expect(creates).toEqual([
+      [...cli, "split-pane", "--pane-id", parentPane, "--right", ...tail],
+      [...cli, "spawn", "--pane-id", parentPane, ...tail],
+      [...cli, "split-pane", "--pane-id", parentPane, "--right", ...tail],
+      [...cli, "spawn", "--pane-id", parentPane, ...tail],
+    ]);
+  });
+
+  it("splits the hinted anchor in the hinted direction and size", async () => {
+    const { calls, mux } = await capture();
+    const cases = [
+      [
+        {
+          kind: "split",
+          anchorPaneId: "9",
+          direction: "down",
+          sizePercent: 40,
+        },
+        ["--pane-id", "9", "--bottom", "--percent", "40"],
+      ],
+      [
+        { kind: "split", anchorPaneId: "9", direction: "left" },
+        ["--pane-id", "9", "--left"],
+      ],
+      [
+        { kind: "split", anchorPaneId: "9", direction: "up" },
+        ["--pane-id", "9", "--top"],
+      ],
+      [
+        { kind: "split-focused", direction: "right", sizePercent: 35 },
+        ["--pane-id", parentPane, "--right", "--percent", "35"],
+      ],
+    ] as const;
+    for (const [placement, flags] of cases) {
+      const created = mux.createPane({
+        context,
+        name: "probe",
+        cwd: "/tmp",
+        background: true,
+        placement,
+      });
+      expect(created).toEqual({ paneId: childPane, server: socket });
+      expect(calls.at(-1)).toEqual([...cli, "split-pane", ...flags, ...tail]);
+    }
+  });
+
+  it("creates hidden panes in a background tab and validates hints", async () => {
+    const { calls, mux } = await capture();
+    const created = mux.createPane({
+      context,
+      name: "probe",
+      cwd: "/tmp",
+      background: false,
+      windowName: "agent-tab",
+      placement: { kind: "hidden" },
+    });
+    expect(created).toEqual({
+      paneId: childPane,
+      server: socket,
+      windowName: "agent-tab",
+    });
+    expect(calls[0]).toEqual([
+      ...cli,
+      "spawn",
+      "--pane-id",
+      parentPane,
+      ...tail,
+    ]);
+    expect(calls.at(-1)).toEqual([
+      ...cli,
+      "set-tab-title",
+      "--tab-id",
+      "3",
+      "agent-tab",
+    ]);
+    const before = calls.length;
+    for (const placement of [
+      { kind: "split", anchorPaneId: "%1", direction: "right" },
+      {
+        kind: "split",
+        anchorPaneId: "9",
+        direction: "right",
+        sizePercent: 100,
+      },
+      { kind: "split-focused", direction: "down", sizePercent: 2.5 },
+    ] as const) {
+      expect(() =>
+        mux.createPane({
+          context,
+          name: "probe",
+          cwd: "/tmp",
+          background: false,
+          placement,
+        }),
+      ).toThrow(/Invalid WezTerm/);
+    }
+    expect(calls.length).toBe(before);
+  });
+});

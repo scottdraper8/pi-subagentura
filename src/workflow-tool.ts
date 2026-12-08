@@ -427,6 +427,8 @@ export function registerWorkflowTool(
             model,
             cwd: ctx.cwd,
             contextText: null,
+            // Hidden as before. With `layout-workflow-agents=live`, an active
+            // layout places workflow agents itself, filling only free slots.
             background: true,
             thinkingLevel,
             supervisorOwner,

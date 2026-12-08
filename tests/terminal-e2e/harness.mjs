@@ -705,6 +705,38 @@ export class TerminalHarness {
     );
   }
 
+  /** The socket file tmux creates for this harness's private `-L` label. */
+  socketPath() {
+    return join(
+      this._env?.TMUX_TMPDIR || "/tmp",
+      `tmux-${process.getuid?.() ?? 0}`,
+      this.socket,
+    );
+  }
+
+  /** Whether a tmux server still answers on this harness's socket. */
+  serverAnswers(timeout) {
+    try {
+      execFileSync("tmux", ["-L", this.socket, "has-session"], {
+        stdio: "ignore",
+        env: this._env,
+        timeout,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * kill-server leaves the socket file behind. Callers remove this harness's
+   * own only once no server answers on it, so a live server stays reachable
+   * and can still be found and killed.
+   */
+  removeDeadSocket() {
+    rmSync(this.socketPath(), { force: true });
+  }
+
   cleanupSync() {
     this.refreshProcesses();
     const processGroupIds = [...this.trackedPids];
@@ -719,6 +751,7 @@ export class TerminalHarness {
       } catch {
         /* server may already be gone during emergency cleanup */
       }
+      if (!this.serverAnswers(2_000)) this.removeDeadSocket();
     }
     if (!this.keep) rmSync(this.root, { recursive: true, force: true });
     this.started = false;
@@ -754,17 +787,9 @@ export class TerminalHarness {
       signalProcessGroups(remaining, "SIGKILL");
       remaining = await waitForProcessGroups(remaining, 2_000);
     }
-    let serverAlive = false;
-    try {
-      execFileSync("tmux", ["-L", this.socket, "has-session"], {
-        stdio: "ignore",
-        env: this._env,
-        timeout: 2_000,
-      });
-      serverAlive = true;
-    } catch {
-      /* no server/session is the expected teardown state */
-    }
+    // No server/session is the expected teardown state.
+    const serverAlive = this.serverAnswers(2_000);
+    if (!serverAlive) this.removeDeadSocket();
     if (!this.keep) rmSync(this.root, { recursive: true, force: true });
     this.started = false;
     this.serverOwned = false;

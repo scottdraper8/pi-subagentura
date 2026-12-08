@@ -51,6 +51,16 @@ import {
   spawnNativeViewer,
 } from "./multiplexer-contracts";
 import { parseJsonValue, parseJsonRecord } from "./json-input";
+import type { Direction, Placement } from "./layout-core";
+
+/**
+ * `new-pane --direction` value for a placement direction. Zellij always
+ * opens a tiled split after the focused pane, so `left` and `up` land on
+ * the same side as `right` and `down`.
+ */
+export function zellijSplitDirection(direction: Direction): "right" | "down" {
+  return direction === "right" || direction === "left" ? "right" : "down";
+}
 
 /**
  * Normalize a zellij pane id to the bare-integer string form used by
@@ -292,6 +302,7 @@ export class ZellijMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string;
+    placement?: Placement;
   }): { paneId: string; windowName?: string; session?: string } {
     validateMuxLaunchContext(this.name, opts.context);
     if (!commandExists("zellij")) {
@@ -334,7 +345,20 @@ export class ZellijMultiplexer implements Multiplexer {
     // zellij we have no attached client, so force background (new-tab) mode
     // — matching how the tmux backend treats its relaxed path. `new-tab`
     // panes are tracked in detached sessions; `new-pane` panes are not.
-    const useBackground = opts.background || !isInZellij;
+    //
+    // Layout placement hints: Zellij can only split its focused pane, so
+    // `split-focused` picks the direction and replaces the background
+    // choice. Anchored `split` hints are ignored (today's behavior), and so
+    // are `hidden` hints: `new-tab` takes focus and switching back is not
+    // focus-neutral, so `opts.background` alone decides, as today.
+    const placement =
+      opts.placement?.kind === "split-focused" ? opts.placement : undefined;
+    const useBackground =
+      (placement === undefined && opts.background) || !isInZellij;
+    const splitDirection =
+      placement === undefined
+        ? "right"
+        : zellijSplitDirection(placement.direction);
 
     // Snapshot panes before creating, so we can identify the new pane by
     // diffing afterwards. Neither `new-tab` nor `new-pane` gives us an id
@@ -396,7 +420,7 @@ export class ZellijMultiplexer implements Multiplexer {
         "zellij",
         "new-pane",
         "zellij",
-        [...sessionFlag, "action", "new-pane", "--direction", "right"],
+        [...sessionFlag, "action", "new-pane", "--direction", splitDirection],
         {
           encoding: "utf8",
           timeout: 10000,

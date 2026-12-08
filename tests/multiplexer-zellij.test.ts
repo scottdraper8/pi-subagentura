@@ -1377,3 +1377,110 @@ it("sendEnter throws improved diagnostic on write 13 failure", async () => {
     /\[zellij\] write 13 failed.*exit code 1.*stderr: pane not found: 99/,
   );
 });
+
+describe("zellij createPane layout placement", () => {
+  afterEach(() => {
+    vi.doUnmock("node:child_process");
+    delete process.env.ZELLIJ;
+    delete process.env.ZELLIJ_SESSION_NAME;
+  });
+
+  async function creates(
+    requests: readonly {
+      background: boolean;
+      placement?: import("../src/layout-core").Placement;
+    }[],
+  ): Promise<string[][]> {
+    process.env.ZELLIJ = "0";
+    process.env.ZELLIJ_SESSION_NAME = "main";
+    const calls: string[][] = [];
+    let panes = [{ id: 1, tab_position: 0 }];
+    installMockExec((_f, args) => {
+      if (isCommandProbe(args)) return "/usr/bin/zellij\n";
+      if (args.includes("list-panes")) return JSON.stringify(panes);
+      if (args.includes("current-tab-info")) return '{"position":0}';
+      calls.push(args);
+      if (args.includes("new-pane") || args.includes("new-tab")) {
+        panes = [...panes, { id: panes.length + 1, tab_position: 0 }];
+      }
+      return "";
+    });
+    const { ZellijMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-zellij")
+    >("../src/multiplexer-zellij");
+    const mux = new ZellijMultiplexer();
+    for (const request of requests) {
+      mux.createPane({
+        context: {
+          kind: "attached",
+          mux: "zellij",
+          paneId: "1",
+          session: "main",
+        },
+        name: "Demo",
+        cwd: "/tmp",
+        windowName: "agent",
+        ...request,
+      });
+    }
+    return calls;
+  }
+
+  const split = (direction: string) => [
+    "--session",
+    "main",
+    "action",
+    "new-pane",
+    "--direction",
+    direction,
+  ];
+  const tab = [
+    ["--session", "main", "action", "new-tab", "--name", "agent"],
+    ["--session", "main", "action", "go-to-tab", "0"],
+  ];
+
+  it("keeps today's argv without a hint, with a default hint, or an anchored split", async () => {
+    const calls = await creates([
+      { background: false },
+      { background: true },
+      { background: false, placement: { kind: "default" } },
+      {
+        background: false,
+        placement: { kind: "split", anchorPaneId: "1", direction: "down" },
+      },
+    ]);
+    expect(calls).toEqual([
+      split("right"),
+      ...tab,
+      split("right"),
+      split("right"),
+    ]);
+  });
+
+  it("splits the focused pane in the hinted direction", async () => {
+    const calls = await creates([
+      {
+        background: true,
+        placement: { kind: "split-focused", direction: "down" },
+      },
+      {
+        background: true,
+        placement: { kind: "split-focused", direction: "up" },
+      },
+      {
+        background: true,
+        placement: { kind: "split-focused", direction: "left" },
+      },
+    ]);
+    expect(calls).toEqual([split("down"), split("down"), split("right")]);
+  });
+
+  it("ignores hidden hints: background alone decides, as today", async () => {
+    const calls = await creates([
+      { background: false, placement: { kind: "hidden" } },
+      { background: true, placement: { kind: "hidden" } },
+    ]);
+    // No new-tab plus go-to-tab for a visible launch.
+    expect(calls).toEqual([split("right"), ...tab]);
+  });
+});

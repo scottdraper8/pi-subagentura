@@ -477,6 +477,91 @@ describe("multiplexer-herdr", () => {
     ]);
   });
 
+  it("honors layout placement hints and keeps the default argv without one", async () => {
+    const calls = installMockExec((call) => {
+      if (isCommandProbe(call.file, call.args)) return "";
+      if (call.args[0] === "pane" && call.args[1] === "get") {
+        return success({ pane: pane("w1:p9") });
+      }
+      if (call.args[0] === "tab") {
+        return success({ root_pane: createdPane("w1:p4") });
+      }
+      return success({ pane: createdPane("w1:p3") });
+    });
+    const { HerdrMultiplexer } = await importFresh<
+      typeof import("../src/multiplexer-herdr")
+    >("../src/multiplexer-herdr");
+    const mux = new HerdrMultiplexer();
+    const base = {
+      name: "review",
+      cwd: "/repo",
+      background: false,
+      parentPane: "w1:p9",
+    };
+    const splitArgs = (): string[] =>
+      calls.filter((call) => call.args[1] === "split").at(-1)!.args;
+
+    mux.createPane(base);
+    const unhinted = splitArgs();
+    mux.createPane({ ...base, placement: { kind: "default" } });
+    expect(splitArgs()).toEqual(unhinted);
+
+    mux.createPane({
+      ...base,
+      placement: {
+        kind: "split",
+        anchorPaneId: "w1:p5",
+        direction: "down",
+        sizePercent: 40,
+      },
+    });
+    expect(splitArgs()).toEqual([
+      "pane",
+      "split",
+      "w1:p5",
+      "--direction",
+      "down",
+      "--ratio",
+      "0.60",
+      "--cwd",
+      "/repo",
+      "--no-focus",
+    ]);
+    mux.createPane({
+      ...base,
+      placement: { kind: "split-focused", direction: "right" },
+    });
+    expect(splitArgs()).toEqual(unhinted);
+
+    const before = calls.length;
+    expect(
+      mux.createPane({ ...base, placement: { kind: "hidden" } }),
+    ).toMatchObject({ paneId: "w1:p4" });
+    expect(
+      calls.slice(before).find((call) => call.args[0] === "tab")!.args,
+    ).toEqual(expect.arrayContaining(["tab", "create", "--no-focus"]));
+    expect(calls.slice(before).some((call) => call.args[1] === "split")).toBe(
+      false,
+    );
+
+    const splits = calls.filter((call) => call.args[1] === "split").length;
+    for (const placement of [
+      { kind: "split", anchorPaneId: "w1:p5", direction: "left" },
+      { kind: "split", anchorPaneId: "--focus", direction: "right" },
+      {
+        kind: "split",
+        anchorPaneId: "w1:p5",
+        direction: "down",
+        sizePercent: 0,
+      },
+    ] as const) {
+      expect(() => mux.createPane({ ...base, placement })).toThrow();
+    }
+    expect(calls.filter((call) => call.args[1] === "split")).toHaveLength(
+      splits,
+    );
+  });
+
   it("rejects Herdr create responses without a stable terminal identity", async () => {
     const calls = installMockExec((call) => {
       if (isCommandProbe(call.file, call.args)) return "";

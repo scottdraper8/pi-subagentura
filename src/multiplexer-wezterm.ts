@@ -16,6 +16,43 @@ import {
   type PaneRef,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
+import type { Direction, Placement } from "./layout-core";
+
+/** `split-pane` direction flags; `--right` is today's visible split. */
+const SPLIT_FLAGS: Readonly<Record<Direction, string>> = {
+  right: "--right",
+  left: "--left",
+  down: "--bottom",
+  up: "--top",
+};
+
+/**
+ * `split-pane` argv for a layout placement: the hinted anchor (or, for
+ * `split-focused`, the parent pane) split in the negotiated direction, with
+ * the new pane's share of the space when a size is hinted.
+ */
+export function weztermPlacementSplitArgs(
+  placement: Extract<Placement, { kind: "split" } | { kind: "split-focused" }>,
+  parent: string,
+): string[] {
+  const anchor = paneId(
+    placement.kind === "split" ? placement.anchorPaneId : parent,
+  );
+  const size = placement.sizePercent;
+  if (
+    size !== undefined &&
+    (!Number.isInteger(size) || size < 1 || size > 99)
+  ) {
+    throw new Error("Invalid WezTerm placement size");
+  }
+  return [
+    "split-pane",
+    "--pane-id",
+    anchor,
+    SPLIT_FLAGS[placement.direction],
+    ...(size === undefined ? [] : ["--percent", String(size)]),
+  ];
+}
 
 function paneId(value: string): string {
   if (!/^\d+$/.test(value)) throw new Error("Invalid WezTerm pane id");
@@ -96,21 +133,29 @@ export class WezTermMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string;
+    placement?: Placement;
   }): { paneId: string; windowName?: string; server: string } {
     validateMuxLaunchContext(this.name, opts.context);
     const context = opts.context;
     if (!context || context.kind !== "attached" || context.mux !== "wezterm")
       throw new Error("WezTerm requires a verified attached pane");
     const parent = paneId(opts.parentPane ?? context.paneId);
-    const args = opts.background
+    // A layout placement hint, when given, replaces the background choice.
+    const placement =
+      opts.placement?.kind === "default" ? undefined : opts.placement;
+    const background =
+      placement === undefined ? opts.background : placement.kind === "hidden";
+    const args = background
       ? ["spawn", "--pane-id", parent]
-      : ["split-pane", "--pane-id", parent, "--right"];
+      : placement !== undefined && placement.kind !== "hidden"
+        ? weztermPlacementSplitArgs(placement, parent)
+        : ["split-pane", "--pane-id", parent, "--right"];
     const output = run(
       [...args, "--cwd", opts.cwd, "--", "bash", "--noprofile", "--norc", "-i"],
       context.server,
     );
     const child = paneId(output.trim());
-    if (opts.background && opts.windowName) {
+    if (background && opts.windowName) {
       try {
         const row = paneRows(
           run(["list", "--format", "json"], context.server),
@@ -127,9 +172,7 @@ export class WezTermMultiplexer implements Multiplexer {
     return {
       paneId: child,
       server: context.server,
-      ...(opts.background && opts.windowName
-        ? { windowName: opts.windowName }
-        : {}),
+      ...(background && opts.windowName ? { windowName: opts.windowName } : {}),
     };
   }
 

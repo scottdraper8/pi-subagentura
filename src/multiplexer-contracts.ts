@@ -13,6 +13,7 @@ import {
   type ExecSyncOptions,
 } from "node:child_process";
 import type { MuxTerminalId } from "./identifier-types";
+import type { Placement } from "./layout-core";
 
 /** Names of the supported multiplexer backends. Kept narrow on purpose. */
 export type MuxName =
@@ -23,6 +24,10 @@ export type MuxName =
   | "rex"
   | "wezterm"
   | "cmux";
+/** tmux window option tagging a host pane's shared parking window. */
+export const TMUX_PARKING_WINDOW_OPTION = "@pi_subagentura_parking";
+export const TMUX_PARKING_WINDOW_NAME = "subagents";
+
 export function isTmuxSocketLabel(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -352,6 +357,14 @@ export interface Multiplexer {
    *                           window/tab. Backends are free to ignore this
    *                           and generate their own (zellij requires unique
    *                           tab names per session).
+   * @param opts.placement     Optional layout placement hint. When present
+   *                           and not `default`, it replaces the
+   *                           `background`/`parentPane` choice: `split`
+   *                           splits its anchor pane focus-neutrally,
+   *                           `split-focused` splits the parent pane, and
+   *                           `hidden` creates the pane out of view.
+   *                           Backends without placement support ignore it,
+   *                           and absent hints keep today's behavior.
    * The returned reference, or resolved promise, must identify a verified pane.
    * @returns paneId           String id usable in subsequent `sendKeys` /
    *                           `getPaneLiveness` / `killPane` calls. The string
@@ -379,6 +392,7 @@ export interface Multiplexer {
     windowName?: string;
     /** Unique id (8 hex) for naming the new session when parent is not in a mux. */
     id?: string;
+    placement?: Placement;
   }): PaneRef | Promise<PaneRef>;
 
   /**

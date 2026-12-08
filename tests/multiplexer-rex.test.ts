@@ -173,6 +173,79 @@ describe("RexMultiplexer", () => {
     expect(run?.args).toContain(currentBlockId);
   });
 
+  it("honors layout placement hints and keeps the default argv without one", async () => {
+    const calls = installRexMock();
+    const { RexMultiplexer } = await loadRex();
+    const mux = new RexMultiplexer();
+    const base = {
+      name: "Review agent",
+      cwd: "/workspace/project",
+      background: false,
+      parentPane: currentBlockId,
+    };
+    const runArgs = (): string[] =>
+      calls
+        .filter(
+          (call) => call.args.includes("--server") && call.args.includes("run"),
+        )
+        .at(-1)!.args;
+
+    mux.createPane(base);
+    const unhinted = runArgs();
+    mux.createPane({ ...base, placement: { kind: "default" } });
+    expect(runArgs()).toEqual(unhinted);
+    mux.createPane({
+      ...base,
+      placement: { kind: "split-focused", direction: "right" },
+    });
+    expect(runArgs()).toEqual(unhinted);
+
+    expect(
+      mux.createPane({
+        ...base,
+        placement: {
+          kind: "split",
+          anchorPaneId: childBlockId,
+          direction: "down",
+          sizePercent: 40,
+        },
+      }),
+    ).not.toHaveProperty("windowName");
+    const placed = runArgs();
+    expect(placed).toEqual(
+      expect.arrayContaining([
+        "--split=below",
+        "--ratio=40",
+        "--block",
+        childBlockId,
+        "--focus=false",
+      ]),
+    );
+    expect(placed).not.toContain("--split=right");
+    expect(placed.indexOf("--block")).toBeLessThan(placed.indexOf("--"));
+
+    expect(
+      mux.createPane({ ...base, placement: { kind: "hidden" } }),
+    ).toHaveProperty("windowName");
+    expect(runArgs().some((arg) => arg.startsWith("--split"))).toBe(false);
+
+    const runs = calls.filter((call) => call.args.includes("run")).length;
+    for (const placement of [
+      { kind: "split", anchorPaneId: "-bad", direction: "up" },
+      {
+        kind: "split",
+        anchorPaneId: childBlockId,
+        direction: "up",
+        sizePercent: 100,
+      },
+    ] as const) {
+      expect(() => mux.createPane({ ...base, placement })).toThrow();
+    }
+    expect(calls.filter((call) => call.args.includes("run"))).toHaveLength(
+      runs,
+    );
+  });
+
   it("sends literal text through stdin and targets the persisted server/session", async () => {
     const calls = installRexMock();
     const { RexMultiplexer } = await loadRex();

@@ -289,6 +289,25 @@ describe("session handler lifecycle callbacks", () => {
     expect(ui.notify).toHaveBeenCalledWith("invalid telemetry", "warning");
   });
 
+  it("warns in the TUI once about a bad layout flag at root session start", () => {
+    const registration = registerHandlers();
+    const getFlag = registration.pi.getFlag;
+    registration.pi.getFlag = vi.fn((name: string) =>
+      name === "subagentura-layout" ? "Not An Id" : getFlag(name),
+    );
+    const ui = { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() };
+
+    startSession(registration, root, "session-a", ui);
+
+    const layoutWarnings = ui.notify.mock.calls.filter(([message]) =>
+      String(message).includes("--subagentura-layout"),
+    );
+    expect(layoutWarnings).toEqual([
+      [expect.stringMatching(/layouts are off for this run/), "warning"],
+    ]);
+    expect(JSON.stringify(ui.notify.mock.calls)).not.toContain("Not An Id");
+  });
+
   it("uses Pi UI prompt events to defer completion delivery", async () => {
     const registration = registerHandlers();
     const ctx = startSession(registration, root, "session-a");

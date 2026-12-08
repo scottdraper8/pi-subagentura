@@ -47,6 +47,11 @@ export interface SpawnTreeContext {
   orchestratorMode?: boolean;
   /** Propagate opt-in recursive coordination through the one-use bootstrap. */
   splitMode?: boolean;
+  /**
+   * The root session's layout manages this lineage: descendants are created
+   * hidden so they never land in the root's managed region.
+   */
+  layoutManaged?: boolean;
   /** Anonymous session correlation carried only by the one-use bootstrap. */
   telemetrySessionId?: string;
   /** Closed analytics mode propagated with the explicit correlation context. */
@@ -172,6 +177,10 @@ export function parseSpawnTreeContext(value: unknown): ParsedSpawnTreeContext {
   if (splitMode !== undefined && typeof splitMode !== "boolean") {
     throw new Error("Invalid lineage bootstrap splitMode");
   }
+  const layoutManaged = raw.layoutManaged;
+  if (layoutManaged !== undefined && typeof layoutManaged !== "boolean") {
+    throw new Error("Invalid lineage bootstrap layoutManaged");
+  }
   const telemetrySessionId =
     raw.telemetrySessionId === undefined
       ? undefined
@@ -214,6 +223,7 @@ export function parseSpawnTreeContext(value: unknown): ParsedSpawnTreeContext {
     ...(artifactDir ? { artifactDir } : {}),
     ...(orchestratorMode ? { orchestratorMode } : {}),
     ...(splitMode ? { splitMode } : {}),
+    ...(layoutManaged ? { layoutManaged } : {}),
     ...(telemetrySessionId
       ? { telemetrySessionId: telemetrySessionId.toLowerCase() }
       : {}),

@@ -22,6 +22,7 @@ import { parseArgs } from "@earendil-works/pi-coding-agent";
 import {
   HIDE_AGENT_LIST_FLAG,
   isAgentListHidden,
+  LAYOUT_FLAG,
   MAX_DEPTH_FLAG,
   isTelemetryEnabled,
   readExtensionSettings,
@@ -162,6 +163,53 @@ describe("generic extension settings", () => {
             defaultValue: "true",
             values: ["false", "true"],
           },
+          {
+            id: "layout",
+            label: "Sub-agent layout",
+            description: expect.stringContaining("off"),
+            defaultValue: "off",
+          },
+          {
+            id: "layout-max-visible",
+            label: "Layout visible agents",
+            description: expect.stringContaining("1-12"),
+            defaultValue: "",
+          },
+          {
+            id: "layout-placement",
+            label: "Layout placement",
+            description: expect.any(String),
+            defaultValue: "newest",
+            values: ["newest", "oldest"],
+          },
+          {
+            id: "layout-restore",
+            label: "Layout restore",
+            description: expect.any(String),
+            defaultValue: "on-idle",
+            values: ["on-idle", "on-close", "never"],
+          },
+          {
+            id: "layout-workflow-agents",
+            label: "Layout workflow agents",
+            description: expect.stringContaining("viewer is global only"),
+            defaultValue: "off",
+            values: ["off", "live", "viewer"],
+          },
+          {
+            id: "layout-viewers",
+            label: "Layout viewers",
+            description: expect.stringContaining("global only"),
+            defaultValue: "off",
+            values: ["off", "in-process", "all"],
+          },
+          {
+            id: "layout-focus",
+            label: "Layout focus",
+            description: expect.stringContaining("global only"),
+            defaultValue: "keep",
+            values: ["keep", "follow"],
+          },
         ],
       },
     );
@@ -174,6 +222,12 @@ describe("generic extension settings", () => {
     expect(flagDescription(HIDE_AGENT_LIST_FLAG)).toMatch(
       /cannot override a persisted/i,
     );
+    expect(api.registerFlag).toHaveBeenCalledWith(LAYOUT_FLAG, {
+      description: expect.stringMatching(
+        /unknown preset id turns layouts off.*warning at session start/,
+      ),
+      type: "string",
+    });
     expect(api.registerFlag).toHaveBeenCalledWith(TELEMETRY_FLAG, {
       description: expect.stringContaining("anonymous"),
       type: "boolean",

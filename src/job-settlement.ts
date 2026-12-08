@@ -5,6 +5,7 @@ import {
   type SubagentResult,
 } from "./helpers";
 import { publishCompletion } from "./completion-coordinator";
+import { notifyLayoutChange } from "./layout-hooks";
 import type { SessionOwnerToken } from "./session-scope";
 import { zeroUsage } from "./usage";
 type SettlementListener = (owner: SessionOwnerToken | undefined) => void;
@@ -75,6 +76,8 @@ function settleAsyncJob(
 ): void {
   jobState.completedAt ??= Date.now();
   const owner = inProcessJobOwner(jobState);
+  // A settled job changes what a layout viewer would show.
+  notifyLayoutChange(owner, "job");
   if (jobState.status === "cancelled") {
     publishInProcessCompletion(
       jobState,

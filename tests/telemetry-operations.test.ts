@@ -99,7 +99,7 @@ describe("operation telemetry", () => {
         outcome: "returned",
         result_status: "ok",
         duration_ms: 1_200,
-        schema_version: 10,
+        schema_version: 11,
         traffic_origin: "unknown",
       },
     });
@@ -256,6 +256,28 @@ describe("operation telemetry", () => {
       ["shortcut", "ctrl+alt+a", "returned"],
     ]);
     expect(JSON.stringify(payloads)).not.toContain("private task");
+  });
+
+  it("captures the layout command by name only, never its preset or arguments", async () => {
+    const { pi } = registration();
+    pi.registerCommand = vi.fn();
+    registerCommandWithTelemetry(pi, "subagent-layout", {
+      description: "",
+      handler: vi.fn(async () => {}),
+    });
+    await pi.registerCommand.mock.lastCall[1].handler(
+      "use private-preset --save project",
+      {} as any,
+    );
+    expect(payloads.map((p) => [p.event, p.properties.operation])).toEqual([
+      ["pi_subagentura_operation_started", "subagent-layout"],
+      ["pi_subagentura_operation_completed", "subagent-layout"],
+    ]);
+    expect(payloads[1].properties).toMatchObject({
+      surface: "command",
+      schema_version: 11,
+    });
+    expect(JSON.stringify(payloads)).not.toMatch(/private-preset|--save/);
   });
 
   it("keeps every extension entry point on the closed operation allowlist", () => {

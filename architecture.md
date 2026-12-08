@@ -285,26 +285,28 @@ abortable-wait, schemas, session-scope,
 orchestration-context,
 cancellation-snapshots, interactive-lineage,
 multiplexer-contracts, usage,
-workflow parser and structured output]
+workflow parser and structured output,
+layout core/presets/reconciler, layout-hooks]
 
   L1[Protocols and platform adapters
 artifact, child protocol, generated CLI,
 multiplexer contract/backends,
 delivery, notifications,
 completion coordinator, completion-turn,
-orchestrator routing]
+orchestrator routing, layout adapters,
+layout config/state store/viewer source]
 
   L2[Execution kernels
 helpers, interactive-tmux,
 workflow-core, workflow-worker,
-workflow-jobs]
+workflow-jobs, layout controller/runtime]
 
   L3[UI and Pi adapters
 rendering, supervisor UI/registration,
 workflow UI/picker/tree,
 tools/in-process, tools/interactive,
 workflow-tool, session-handlers,
-cancel registration]
+cancel registration, layout command/viewer]
 
   L4[Composition
 workflow.ts internal barrel
@@ -325,6 +327,7 @@ Notable dependency facts:
 - `workflow-worker.ts` loads `workflow-worker-thread.mjs` by file URL, not by a normal TypeScript import.
 - `subagent-artifact-cli.ts` supplies source text; it is materialized into each artifact directory rather than launched as the installed TypeScript module.
 - Registration stays in adapters and the composition root; storage/protocol modules do not register Pi tools.
+- `layout-core.ts`, `layout-presets.ts`, and `layout-reconciler.ts` import only each other and `assert-never`; they perform no I/O and read no clock. Registries, launch, and the poller reach the layout runtime only through the `layout-hooks.ts` leaf, so the layout modules stay out of their import graphs.
 
 ### Testing the boundaries
 
@@ -335,6 +338,12 @@ result types are erased at runtime. Shared backend helpers live in
 `multiplexer-contracts.ts`, which imports only Node's child-process API. The
 concrete backends can therefore load independently of the registry; the module
 boundary test in `tests/multiplexer.test.ts` verifies that separation.
+
+The pure layout modules are compiled by `tsconfig.core.json`, and
+`tests/layout-core-boundary.test.ts` rejects any other import, `require`, or
+`node:` reference in them. The engine, reconciler, and presets are tested
+directly, the adapters against simulators and a shared contract kit, and the
+tmux adapter against real servers on private sockets.
 
 Integration tests still exercise the boundaries that require coordination.
 The parser in `workflow-worker.ts` still imports Pi-facing helpers, so importing
@@ -637,6 +646,69 @@ Cancellation first preserves authority on disk, then tears down the process:
 6. let the wrapper's `EXIT` trap append `process_exited`.
 
 The filesystem action precedes pane kill so a crash between those operations still leaves cancellation truth.
+
+### 6.6 Sub-agent layouts
+
+Sub-agent layouts are off by default. With the `layout` setting off, no
+controller exists, launches pass the same `createPane` arguments as before,
+the tool text is unchanged, and the layout state file is never written. The
+user guide is [docs/layouts.md](docs/layouts.md).
+
+Only a root Pi session manages a layout, one controller per parent session id,
+bound to the attached host pane Pi runs in. Detached launch contexts have no
+host pane. Child Pi processes never create a controller; when the root
+manages a child, the child's own interactive children start hidden unless
+launched with `background: false` (fixed at launch through the spawn-tree
+context). In-process sub-agent sessions run inside an orchestration context,
+and their launches stay unmanaged.
+
+The layering keeps the policy pure:
+
+1. `layout-core.ts` `reduce(state, event, config, caps, now)` is a
+   deterministic state machine over agents, slots, and the host mode
+   (`idle`, `active`, `manual-geometry`, `manual`, `restoring`, `suspended`).
+2. `layout-reconciler.ts` `plan` turns the desired layout, the observation,
+   and the negotiated capabilities into at most 32 adapter operations, and
+   reports degradations and drift. It never emits an operation outside the
+   capabilities.
+3. `layout-controller.ts` runs one serial, coalescing queue per host:
+   observe, feed drift into the engine, plan, apply with a per-call timeout,
+   and record the re-observed result. A journal credits partially failed
+   batches to the engine, so they are never mistaken for user changes.
+4. One adapter per `MuxName` in `layout-adapters/index.ts` negotiates
+   capabilities, observes, snapshots, applies, and restores synchronously for
+   the shutdown path. Backends without layout support use the `none` adapter.
+
+Observed drift never produces corrective operations: geometry-only drift
+moves the host to `manual-geometry`, and structural drift to `manual`. The
+automatic restore is skipped after any user change; an explicit `restore`
+command still runs. Automatic operations never move the engaged pane (the
+active pane of the active window on an attached session).
+
+Launches never wait on a reconcile and never fail because of the layout.
+`prepareLaunchLayout` returns unmanaged launches synchronously; a managed
+launch waits at most 1.5 seconds for a new controller. It then calls the synchronous, I/O-free `reserve` for its creation placement,
+`bindReservation` right after `createPane`, and `release` in a `finally`. A
+placed `createPane` that fails is retried once without placement, except for
+an unconfirmed allocation.
+
+Lifecycle: the controller saves its state through `LayoutStateStore` in
+`<cwd>/.pi/subagentura-layout.json`. `quit`, `reload`, and `resume` keep the
+arrangement, and the next start re-adopts surviving panes after rehydrate. On
+`new` and `fork`, `beginLayoutShutdown` disposes the controller, the session's
+panes are killed, and `restoreSync` restores the original arrangement within a
+2-second budget before the session's entry is deleted. A restore blocked by an
+in-flight call is finished at the first later root `session_start` at which
+that call has settled and no controller is being created for its session (at
+most four such restores are kept).
+
+Read-only viewers (`layout-viewer.ts`, `layout-viewer-source.ts`,
+`layout-viewer-script.ts`) are controller-owned layout agents with no
+completion protocol. They are never written to `subagentura-state.json`, and
+every viewer closes when its session ends, including on reload. The feed runs
+over a per-session Unix socket in a private `mkdtemp` directory; each viewer
+authenticates with a one-use token delivered through a mode-0600 bootstrap
+file, never through argv or the environment.
 
 ---
 
@@ -1085,6 +1157,9 @@ Background jobs retain live samples by agent ID and aggregate only still-running
 | Session ownership                       | `session-scope.ts` live scope registry                                 |                    Yes |                       No | New `session_start` generation         |
 | Interactive lineage                     | bounded lineage manifests                                              |                    Yes |                      Yes | Supervisor projection                  |
 | Cancellation diagnostics                | configured snapshot directory                                          |                    Yes |                      Yes | Explicit inspection only               |
+| Layout controller state and overrides   | `<cwd>/.pi/subagentura-layout.json`, one entry per parent session      |                    Yes |                      Yes | Re-adopted on startup/reload/resume    |
+| Layout preset registrations             | `layout-config.ts` registry on `globalThis`                            |                    Yes |                       No | Registering extension emits again      |
+| Layout viewer panes and feed            | `layout-viewer.ts` per-session registry and private socket directory   |                     No |                       No | None; viewers close with the session   |
 
 ### 11.2 Authority table
 
@@ -1103,6 +1178,7 @@ Background jobs retain live samples by agent ID and aggregate only still-running
 | What is a workflow job result?                  | Settled `WorkflowJobState` promise/result                                                          | Worker progress log, notification summary                   |
 | What usage did process workflow runner consume? | Aggregated assistant usage in child session JSONL                                                  | Artifact output byte size                                   |
 | What does a workflow cost value mean?           | Numeric usage plus explicit `costSource`; Pi SDK-derived cost defaults to an estimate              | Object-shaped SDK cost, `$0` as proof of free pricing       |
+| Which agents should a layout show?              | The session controller's engine state and current settings                                         | Observed pane arrangement, which only adopts or escalates   |
 | What usage does a failed background job expose? | `WorkflowExecutionError.usage` mirrored into `WorkflowJobState.snapshot` before terminal consumers | Stale progress or the last live agent sample                |
 
 ---
@@ -1205,6 +1281,32 @@ The following table inventories the tracked runtime source modules and companion
 |  69 | `src/multiplexer-live-probes.ts`             | Read-only bounded backend queries that verify pane ownership against the current process ancestry                               | `multiplexer-contracts`, `multiplexer-process-context`                                                                                                                                                                                                                                                        |
 |  70 | `src/multiplexer-current-context.ts`         | Shared fail-closed current-pane ownership resolution for auto selection and activity                                            | `multiplexer-contracts`, `multiplexer-live-probes`, `multiplexer-process-context`                                                                                                                                                                                                                             |
 |  71 | `src/multiplexer-wezterm.ts`                 | Native WezTerm CLI pane transport, socket-pinned operations, and bounded screen capture                                         | `multiplexer-contracts`                                                                                                                                                                                                                                                                                       |
+|  72 | `src/layout-core.ts`                         | Pure layout engine: agent and host state machine, priorities, cap, restore policy, and `reduce`                                 | `layout-presets`, `assert-never`                                                                                                                                                                                                                                                                              |
+|  73 | `src/layout-presets.ts`                      | Built-in presets, declarative preset validator, in-memory preset registry, and cell compiler                                    | None                                                                                                                                                                                                                                                                                                          |
+|  74 | `src/layout-reconciler.ts`                   | Pure planner from desired layout and observation to capability-bounded operations, drift, and degradations                      | `layout-core`, `layout-presets`, `assert-never`                                                                                                                                                                                                                                                               |
+|  75 | `src/layout-adapter-contract.ts`             | Layout adapter interface, host identity, observe/snapshot/apply/restore results, and command time budgets                       | Type-only `layout-core`, `layout-reconciler`, `multiplexer-contracts`                                                                                                                                                                                                                                         |
+|  76 | `src/layout-adapters/index.ts`               | Layout adapter registry keyed by every `MuxName`                                                                                | The per-backend adapters; type-only `layout-adapter-contract`, `multiplexer-contracts`                                                                                                                                                                                                                        |
+|  77 | `src/layout-adapters/none.ts`                | Adapter with no capabilities for backends without layout support                                                                | `layout-core`, `layout-adapter-contract`; type-only `multiplexer-contracts`                                                                                                                                                                                                                                   |
+|  78 | `src/layout-adapters/tmux.ts`                | tmux adapter: managed-region rewrites, guarded park/unpark/swap/geometry/zoom/focus, and exact restore                          | `layout-adapter-contract`, `tmux-layout`, `tmux-state`, `assert-never`; type-only `layout-core`                                                                                                                                                                                                               |
+|  79 | `src/layout-adapters/tmux-layout.ts`         | tmux `window_layout` parser and checksummed serializer, region subtree rewrite, and close-reflow model                          | Type-only `layout-core`                                                                                                                                                                                                                                                                                       |
+|  80 | `src/layout-adapters/tmux-state.ts`          | tmux version gating and capabilities, command runner, pane-state parsing, guards, and snapshot encoding                         | `layout-core`, `layout-adapter-contract`, `multiplexer-contracts`, `tmux-layout`, `assert-never`                                                                                                                                                                                                              |
+|  81 | `src/layout-adapters/wezterm.ts`             | WezTerm adapter: placement, observation, opt-in parking, and structural restore                                                 | `layout-adapter-contract`, `wezterm-state`, `assert-never`; type-only `layout-core`                                                                                                                                                                                                                           |
+|  82 | `src/layout-adapters/wezterm-state.ts`       | WezTerm help-contract probing, capabilities, CLI runner, and `cli list` state parsing                                           | `layout-core`, `layout-adapter-contract`, `multiplexer-contracts`, `assert-never`                                                                                                                                                                                                                             |
+|  83 | `src/layout-adapters/zellij.ts`              | Zellij adapter: focused-pane placement, membership observation, and structural restore                                          | `layout-core`, `layout-adapter-contract`, `multiplexer-contracts`, `assert-never`                                                                                                                                                                                                                             |
+|  84 | `src/layout-adapters/herdr.ts`               | Herdr adapter: anchored placement, hidden tabs, membership observation, and opt-in parking                                      | `layout-core`, `layout-adapter-contract`, `multiplexer-herdr`, `membership`, `assert-never`                                                                                                                                                                                                                   |
+|  85 | `src/layout-adapters/herdr-core.ts`          | Herdr Core adapter with no capabilities (independent terminals)                                                                 | `none`                                                                                                                                                                                                                                                                                                        |
+|  86 | `src/layout-adapters/cmux.ts`                | cmux adapter: negotiated anchored placement, hidden surfaces, and membership observation                                        | `layout-core`, `layout-adapter-contract`, `multiplexer-contracts`, `multiplexer-cmux`, `membership`                                                                                                                                                                                                           |
+|  87 | `src/layout-adapters/rex.ts`                 | Rex adapter: anchored placement and negotiated membership observation                                                           | `layout-core`, `layout-adapter-contract`, `multiplexer-contracts`, `membership`                                                                                                                                                                                                                               |
+|  88 | `src/layout-adapters/membership.ts`          | Shared CLI runner, snapshot envelope, and apply loop for the membership-observing adapters                                      | `layout-adapter-contract`, `assert-never`; type-only `layout-core`, `layout-presets`, `multiplexer-contracts`                                                                                                                                                                                                 |
+|  89 | `src/layout-config.ts`                       | Layout settings resolution, preset files, preset registration API and event bus, and runtime overrides                          | `layout-presets`, `settings`, `helpers`, `json-input`, `assert-never`; type-only `layout-core`; external `@juanibiapina/pi-extension-settings`                                                                                                                                                                |
+|  90 | `src/layout-controller.ts`                   | Per-host controller: reservations, serial coalescing queue, drift adoption, journal, suspension, and restore                    | `layout-core`, `layout-presets`, `layout-reconciler`, `layout-adapter-contract`, `layout-adapters/index`, `layout-config`, `settings`, `multiplexer-contracts`, `helpers`                                                                                                                                     |
+|  91 | `src/layout-runtime.ts`                      | Binds controllers to launches, poller nudges, tool guidance, descendants, and the session lifecycle                             | `layout-controller`, `layout-config`, `layout-hooks`, `layout-state-store`, `layout-adapters/tmux-state`, `interactive-lineage`, `multiplexer-current-context`, `orchestration-context`, `session-scope`, `settings`, `helpers`; type-only `interactive-tmux`, `spawn-tree-context`                           |
+|  92 | `src/layout-hooks.ts`                        | Leaf hooks for layout change nudges and tool-guidance updates, shared through `globalThis`                                      | None                                                                                                                                                                                                                                                                                                          |
+|  93 | `src/layout-state-store.ts`                  | Per-session entries in `.pi/subagentura-layout.json`: lock, atomic 0600 writes, and bounded eviction                            | `artifact`, `helpers`; type-only `layout-config`, `layout-controller`                                                                                                                                                                                                                                         |
+|  94 | `src/layout-command.ts`                      | `/subagent-layout` parsing, completions, and execution, and the supervisor overlay's layout controls                            | `layout-config`, `layout-controller`, `layout-core`, `layout-presets`, `layout-runtime`, `layout-viewer`, `settings`, `telemetry-operations`, `helpers`; type-only `interactive-supervisor-ui`, `session-scope`                                                                                               |
+|  95 | `src/layout-viewer.ts`                       | Read-only viewer launcher, settings gate, per-session registry, streaming ticks, and close conditions                           | `layout-controller`, `layout-config`, `layout-runtime`, `layout-hooks`, `layout-viewer-source`, `multiplexer`, `multiplexer-contracts`, `session-scope`, `workflow-jobs`, `helpers`                                                                                                                           |
+|  96 | `src/layout-viewer-source.ts`                | Viewer feed server with one-use tokens, redacted bounded snapshots, and safe artifact tail reads                                | `layout-viewer-script`, `notifications`, `artifact`, `helpers`; type-only `workflow-jobs`                                                                                                                                                                                                                     |
+|  97 | `src/layout-viewer-script.ts`                | Source of the generated viewer script plus the shared strip patterns and bounds                                                 | None project-internal                                                                                                                                                                                                                                                                                         |
 
 ---
 
@@ -1212,9 +1314,9 @@ The inventory also includes these worker protocol companions:
 
 | #   | Source                   | Responsibility                                                       | Direct project dependencies                             |
 | --- | ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------- |
-| 71  | `src/workflow-rpc.ts`    | Discriminated worker request/response contracts and validator bridge | Type-only `workflow-script`; runtime `workflow-rpc.mjs` |
-| 72  | `src/workflow-rpc.mjs`   | Runtime validation of unknown worker and host messages               | Type-only JSDoc `workflow-rpc.ts`                       |
-| 73  | `src/workflow-rpc.d.mts` | Declaration surface for runtime protocol guards                      | Type-only `workflow-rpc`                                |
+| 98  | `src/workflow-rpc.ts`    | Discriminated worker request/response contracts and validator bridge | Type-only `workflow-script`; runtime `workflow-rpc.mjs` |
+| 99  | `src/workflow-rpc.mjs`   | Runtime validation of unknown worker and host messages               | Type-only JSDoc `workflow-rpc.ts`                       |
+| 100 | `src/workflow-rpc.d.mts` | Declaration surface for runtime protocol guards                      | Type-only `workflow-rpc`                                |
 
 Both `workflow-worker.ts` and `workflow-worker-thread.mjs` depend on these
 shared contracts and validators. The worker thread and runtime validators are
@@ -1241,6 +1343,7 @@ Runtime companions have distinct loading/materialization rules:
 | `workflow-rpc.mjs`                      | Shared runtime guards imported directly by the worker and re-exported through the typed host bridge          |
 | `workflow-rpc.d.mts`                    | Declaration-only surface for the runtime message guards                                                      |
 | generated artifact `cli.mjs`            | Source string comes from the installed package but is written into each artifact directory and invoked there |
+| generated layout `viewer.mjs`           | Source string from `layout-viewer-script.ts`, written mode 0700 into the private viewer socket directory     |
 | `ORCHESTRATOR_SYSTEM_PROMPT.md`         | Loaded as a package asset by file URL, not a code module                                                     |
 | `ORCHESTRATOR_V2_SYSTEM_PROMPT.md`      | Loaded as a package asset by file URL for the prompt-directed thin router; not a code module                 |
 | `ORCA_INTERACTIVE_SYSTEM_PROMPT.md`     | Shared prompt-only Orca interactive-delegation guidance asset; not a code module                             |
@@ -1359,6 +1462,20 @@ The restrictive exports map matters: shipping all source files in `package.json#
 - [ ] `agent_settled` settles the exact wake before coordinator settlement.
 - [ ] Session start seals recovered groups and recovers wakes before polling.
 - [ ] Session replacement/shutdown clears wake timers before old-owner delivery.
+
+### Sub-agent layouts
+
+- [ ] With layouts off, no controller exists, launches and tool text are unchanged, and `.pi/subagentura-layout.json` is not written.
+- [ ] Only a root session manages a layout; child and in-process sub-agent sessions never create or touch a controller.
+- [ ] `layout-core.ts`, `layout-presets.ts`, and `layout-reconciler.ts` stay pure: no I/O, clock, or imports beyond each other and `assert-never`.
+- [ ] Observed drift never produces corrective operations; it is adopted or escalates the host to a manual mode.
+- [ ] The automatic restore is skipped after user changes; an explicit restore still runs.
+- [ ] Automatic operations never move the engaged pane, and focus moves only on an explicit promote with `layout-focus=follow`.
+- [ ] A launch never fails or waits on a reconcile because of the layout; reservations are released in `finally`.
+- [ ] On `new` and `fork`, managed panes are killed before the original arrangement is restored.
+- [ ] `layout-viewers`, `layout-focus`, and `layout-workflow-agents=viewer` are never taken from a project file.
+- [ ] Viewer tokens never appear in argv, the environment, or shell history, and viewers are never written to `subagentura-state.json`.
+- [ ] Preset ids and command arguments never enter telemetry.
 
 ### Telemetry
 

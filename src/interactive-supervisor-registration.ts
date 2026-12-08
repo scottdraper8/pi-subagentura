@@ -45,6 +45,7 @@ import {
 import { snapshotInProcessSession } from "./cancellation-snapshots";
 import { updateRunningSubagentFooter } from "./artifact-poller";
 import { cancelWorkflowJob, workflowJobsForOwner } from "./workflow-jobs";
+import { createSupervisorLayout } from "./layout-command";
 import {
   interactiveStateBelongsToOwner,
   resolveLiveSessionScope,
@@ -457,8 +458,9 @@ async function loadSupervisorProjection(
 export function supervisorStatusLines(
   projection: SupervisorProjection | undefined,
   refreshError: string | undefined,
+  layoutLines: readonly string[] = [],
 ): string[] {
-  const lines: string[] = [];
+  const lines: string[] = [...layoutLines];
   const counts = new Map<string, number>();
   for (const issue of projection?.issues ?? []) {
     counts.set(issue.kind, (counts.get(issue.kind) ?? 0) + 1);
@@ -502,6 +504,8 @@ export function registerInteractiveSupervisor(
     const sessionId = ctx.sessionManager?.getSessionId?.();
     const activeOwner = owner();
     const activeSpawnTreeContext = spawnTreeContext();
+    // Root sessions only: a child session has no layout controller.
+    const layout = createSupervisorLayout(sessionScope, sessionId);
     let refreshError: string | undefined;
     let projection = await loadSupervisorProjection(
       activeSpawnTreeContext,
@@ -519,8 +523,11 @@ export function registerInteractiveSupervisor(
             projection?.items ?? directSupervisorItems(sessionId, activeOwner),
             activeOwner,
           ),
-        status: () => supervisorStatusLines(projection, refreshError),
+        status: () =>
+          supervisorStatusLines(projection, refreshError, layout.statusLines()),
+        layout: layout.controls,
         refresh: async () => {
+          layout.refresh();
           // A swallowed failure used to freeze the snapshot indefinitely with no
           // indication; the error now reaches the overlay footer.
           try {

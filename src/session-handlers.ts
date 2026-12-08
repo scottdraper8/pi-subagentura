@@ -67,6 +67,11 @@ import {
 } from "./session-scope";
 import { closeActiveInteractiveSupervisor } from "./interactive-supervisor-ui";
 import {
+  activateLayoutSession,
+  beginLayoutSession,
+  beginLayoutShutdown,
+} from "./layout-runtime";
+import {
   clearCompletionTurnWake,
   isOrchestratorMode,
   isOrchestratorV2Enabled,
@@ -611,9 +616,20 @@ export function registerSessionHandlers(
     const previousTelemetry = scope.telemetry;
     if (scope.lifecycle === "started") {
       const previousOwner = sessionOwner(scope);
+      // No shutdown event retired the previous generation: settle its layout
+      // without waiting, around the pane cleanup.
+      const layoutShutdown = allowRootLineage
+        ? beginLayoutShutdown({
+            scope,
+            reason: event.reason,
+            cwd: scope.cwd,
+            wait: false,
+          })
+        : undefined;
       retireTelemetrySession(scope.telemetry);
       closeActiveInteractiveSupervisor(previousOwner);
       cleanupScopeGeneration(scope, previousOwner, event, "session_start", ctx);
+      layoutShutdown?.finish();
       retireSessionScopedCompletions(
         previousOwner,
         event.reason === "new" || event.reason === "fork",
@@ -630,6 +646,17 @@ export function registerSessionHandlers(
     scope.sessionManager = ctx.sessionManager;
     clearFreshChildLineage(scope, event.reason);
     const sessionId = ctx.sessionManager?.getSessionId?.();
+    const layoutStart = {
+      scope,
+      reason: event.reason,
+      cwd: ctx.cwd,
+      sessionId,
+      ephemeral:
+        typeof ctx.sessionManager?.getSessionFile === "function" &&
+        ctx.sessionManager.getSessionFile() === undefined,
+      onInvalid: (message: string) => ctx.ui?.notify?.(message, "warning"),
+    };
+    if (allowRootLineage) beginLayoutSession(layoutStart);
     const orchestratorMode = isOrchestratorMode(pi);
     const orchestratorV2Mode = isOrchestratorV2Enabled(pi);
     const isChild = !allowRootLineage;
@@ -820,12 +847,17 @@ export function registerSessionHandlers(
         logSessionError("orchestratorv2_wake_recovery_failed", error);
       }
     }
+    // After rehydrate, so a saved layout re-adopts the restored agents.
+    if (allowRootLineage) activateLayoutSession(layoutStart);
     ensureInteractivePoller(globalState);
     scope.workflowAdmissionClosed = false;
     if (ctx.mode === "tui" && ctx.hasUI) startupMux = observeStartupMux();
   });
 
-  pi.on("session_shutdown", (event, ctx) => {
+  const shutdownScope = (
+    event: { reason?: string } | undefined,
+    ctx: ExtensionContext | undefined,
+  ): void => {
     if (scope.lifecycle !== "started") return;
     startupMux?.retire();
     startupMux = undefined;
@@ -870,6 +902,30 @@ export function registerSessionHandlers(
         /* best effort */
       }
     }
+  };
+
+  pi.on("session_shutdown", (event, ctx) => {
+    if (scope.lifecycle !== "started") return;
+    // A managed layout is disposed first. On new/fork it waits, boundedly,
+    // for an in-flight backend call, then the panes are killed below, and
+    // only then is the original arrangement restored.
+    const layoutShutdown = allowRootLineage
+      ? beginLayoutShutdown({
+          scope,
+          reason: event?.reason,
+          cwd: scope.cwd ?? ctx?.cwd,
+          wait: true,
+        })
+      : undefined;
+    if (layoutShutdown?.ready === undefined) {
+      shutdownScope(event, ctx);
+      layoutShutdown?.finish();
+      return;
+    }
+    return layoutShutdown.ready.then(() => {
+      shutdownScope(event, ctx);
+      layoutShutdown.finish();
+    });
   });
 
   return scope;

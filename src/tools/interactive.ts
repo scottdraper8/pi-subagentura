@@ -71,8 +71,16 @@ import {
   upsertOrchestratorRoutingEntry,
   type OrchestratorRoutingEntry,
 } from "../orchestrator-routing";
-import { InteractiveParams, MAX_INTERACTIVE_CONTEXT_BYTES } from "../schemas";
-import { registerToolWithDefaultGuidance } from "../tool-guidance";
+import {
+  InteractiveLayoutParams,
+  InteractiveParams,
+  MAX_INTERACTIVE_CONTEXT_BYTES,
+} from "../schemas";
+import { setLayoutGuidanceUpdater } from "../layout-hooks";
+import {
+  registerToolWithDefaultGuidance,
+  registeredToolDefinition,
+} from "../tool-guidance";
 import { updateRunningSubagentFooter } from "../artifact-poller";
 import {
   findSessionScope,
@@ -536,6 +544,30 @@ function formatCurrentPaneActivity(activity: CurrentPaneActivity): string {
   return `Current pane activity: ${activity.status}. ${location}`;
 }
 
+/**
+ * Switch the `background` parameter text of a registered
+ * `subagent_interactive` between the classic wording and the wording for an
+ * active sub-agent layout, re-registering only when it changes and keeping
+ * the tool's active state.
+ */
+function watchLayoutGuidance(pi: ExtensionAPI): void {
+  const registered = registeredToolDefinition(pi, "subagent_interactive");
+  if (registered === undefined) return;
+  let layoutActive = false;
+  setLayoutGuidanceUpdater(pi, (active) => {
+    if (active === layoutActive) return;
+    const before = pi.getActiveTools?.();
+    const parameters: typeof registered.parameters = active
+      ? InteractiveLayoutParams
+      : InteractiveParams;
+    pi.registerTool({ ...registered, parameters });
+    layoutActive = active;
+    if (before !== undefined && !before.includes(registered.name)) {
+      pi.setActiveTools(before);
+    }
+  });
+}
+
 export function registerInteractiveSubagentTools(
   pi: ExtensionAPI,
   registrationScope?: SessionScope,
@@ -934,9 +966,11 @@ export function registerInteractiveSubagentTools(
         });
         updateRunningSubagentFooter(ctx.ui, launchOwner);
 
-        const displayMode = state.windowName
-          ? "background (new window/tab)"
-          : "visible split";
+        const displayMode = state.layoutManaged
+          ? "placed by the active sub-agent layout"
+          : state.windowName
+            ? "background (new window/tab)"
+            : "visible split";
         const locationLines = [`Artifact: ${state.artifactDir}`];
         if (!(state.mux === "tmux" && process.env.TMUX)) {
           locationLines.push(`Attach: ${state.attachCommand}`);
@@ -1025,6 +1059,7 @@ export function registerInteractiveSubagentTools(
       );
     },
   });
+  if (!isChild) watchLayoutGuidance(pi);
 
   // ── Tool 8: inspect attachable tmux-backed sessions ────────────────
   registerToolWithDefaultGuidance(pi, {

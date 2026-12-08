@@ -7,10 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add sub-agent layouts, off by default. A layout places interactive
+  sub-agent panes around the root session's pane, parks agents beyond a
+  visible cap, refills freed slots, detects manual pane changes, and restores
+  the original arrangement when the work ends. With the layout off, launches,
+  tool text, status output, and files are unchanged. See
+  [Sub-agent layouts](docs/layouts.md).
+- Add the `layout`, `layout-max-visible`, `layout-placement`,
+  `layout-restore`, `layout-workflow-agents`, `layout-viewers`, and
+  `layout-focus` settings and the `--subagentura-layout <id|off>` launch flag.
+  `layout-viewers`, `layout-focus`, and `layout-workflow-agents: "viewer"` are
+  global-only.
+- Add the built-in `main-stack`, `grid`, `focus`, and `bottom-strip` presets,
+  validated preset files (`subagentura-layouts.json`, global and project), the
+  `registerSubagentLayoutPreset` and `LayoutPresetRegistrationError` exports,
+  and the `pi-subagentura:layout-preset` event-bus channel.
+- Add `/subagent-layout` to show the layout status and change the preset, cap,
+  and placement (`--save global|project` persists them), and to promote, swap,
+  pin, park, restore, and resume. The `/subagents` overlay adds the layout
+  keys `p`, `z`, `i`, `w`, `L`, `+`/`=`, and `-` while a layout is active.
+- Add layout support for tmux (full; tmux 3.2 or later) and placement at
+  creation for WezTerm, Zellij, Herdr, cmux, and Rex. Herdr Core has none.
+- Add opt-in read-only viewer panes for in-process jobs, workflow progress,
+  and agent artifacts. Viewers stream over a private per-session socket with
+  one-use tokens, and their text is redacted and stripped of terminal control
+  sequences.
+
 ### Changed
 
 - Report the failed `ps` stage, rejection reason, and elapsed inspection time
   when mux discovery cannot verify process ancestry on macOS or Linux.
+- Use telemetry schema v11, which adds the `subagent-layout` command to the
+  operation allowlist. Preset ids and command arguments are not sent.
+- While a layout is active, describe the `subagent_interactive` `background`
+  parameter in terms of the layout: omitted lets the layout place the agent,
+  `true` starts it parked, and `false` gives it priority for a visible slot.
+- Redact Anthropic keys in their hyphenated form (`sk-ant-api03-…`) and whole
+  PEM private key blocks, from the BEGIN line through the END line, in
+  sanitized output.
 
 ## [4.5.0] - 2026-11-30
 

@@ -14,6 +14,10 @@ some schema-v8 builds emitted the new label before the version bump.
 Schema v10 adds cmux to `mux`, `requested_mux`, and `parent_mux`. Earlier
 events cannot distinguish cmux from unknown or unsupported backends; the
 `parent_mux` label remains a marker observation and never selects a target.
+Schema v11 adds the `subagent-layout` command to the closed `operation`
+allowlist for `operation_started` and `operation_completed`. Only the command
+name is sent: layout preset ids, agent names, and every other command argument
+stay local. Earlier events cannot contain this operation.
 
 ## Measurement contract
 

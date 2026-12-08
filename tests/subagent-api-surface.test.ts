@@ -7,6 +7,8 @@
  * **Public (intentionally supported):**
  *   - `default`           — Extension activator function (primary entry)
  *   - `SubagentDetails`   — Discriminated-union type for tool-result details
+ *   - `registerSubagentLayoutPreset` — Declarative layout preset registration
+ *   - `LayoutPresetRegistrationError` — What that registration throws
  *
  * **Testing / internal (re-exported for test access; NOT part of the
  *    supported public API — may change without a minor bump):**
@@ -55,6 +57,7 @@ function _typeExportGuard(
 // (a) Runtime-visible named exports (value exports visible via Object.keys)
 const RUNTIME_EXPORTS = [
   "ACTIVE_TOOL_DEBOUNCE_MS",
+  "LayoutPresetRegistrationError",
   "MAX_REGISTRY_SIZE",
   "SubagentLiveStatus",
   "SubagentResult",
@@ -63,6 +66,7 @@ const RUNTIME_EXPORTS = [
   "pollArtifactChanges",
   "pruneCompletedJobs",
   "pruneOldestJob",
+  "registerSubagentLayoutPreset",
   "rehydrateInteractiveSubagents",
   "scheduleJobCleanup",
   "startSubagentJob",

@@ -18,7 +18,8 @@ Vitest discovery is limited to the root `tests/**/*.test.ts` tree, so nested
 repositories and worktrees are not collected as tests.
 
 `npm run typecheck` also runs an incremental strict-core check. The dependency-light
-identifier and usage modules and the public workflow declarations enable
+identifier and usage modules, the pure layout modules, and the public workflow
+declarations enable
 `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes` in
 `tsconfig.core.json`; compile-only negative contracts live under `typechecks/`
 and in the public workflow declaration tests. Expand that scope only after

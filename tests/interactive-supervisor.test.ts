@@ -25,6 +25,8 @@ import {
   interactiveSupervisorColumnCount,
   interactiveSupervisorMinimumGridWidth,
   showInteractiveSupervisor,
+  type AsyncSupervisorItem,
+  type SupervisorLayoutAction,
 } from "../src/interactive-supervisor-ui";
 import {
   LINEAGE_SCHEMA_VERSION,
@@ -2521,5 +2523,146 @@ describe("interactive supervisor", () => {
     component.handleInput("x");
     component.handleInput("X");
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe("supervisor layout controls", () => {
+  function layoutOverlay(active: boolean) {
+    const items = [state("one"), state("two")].map((entry) => ({
+      kind: "interactive" as const,
+      state: entry,
+      depth: 0,
+      actionable: true,
+    }));
+    const act = vi.fn((action: SupervisorLayoutAction) => ({
+      text: `did ${action.kind}`,
+      level: "info" as const,
+    }));
+    const notify = vi.fn();
+    const layout = {
+      active: () => active,
+      badges: (item: AsyncSupervisorItem) =>
+        item.kind === "interactive" && item.state.id === "one"
+          ? ["[slot 1]", "[pinned]"]
+          : ["[parked]"],
+      act,
+    };
+    const component = new InteractiveSupervisorComponent({
+      done: vi.fn(),
+      notify,
+      items: () => items,
+      layout,
+      status: () =>
+        supervisorStatusLines(undefined, undefined, [
+          "Layout main-stack · cap 2 · mode active",
+        ]),
+    });
+    return { component, act, notify, items };
+  }
+
+  it("renders badges, the layout help line, and the layout status line", () => {
+    const { component } = layoutOverlay(true);
+    const rendered = component.render(160).join("\n");
+    expect(rendered).toContain("▶ ▸ [slot 1] [pinned] [registry]");
+    expect(rendered).toContain("○ ▸ [parked] [registry]");
+    expect(rendered).toContain(
+      "│ Layout: p promote · z park · i pin · w swap · L preset · +/- cap",
+    );
+    expect(rendered).toContain("│ Layout main-stack · cap 2 · mode active");
+    const narrow = component.render(60).join("\n");
+    expect(narrow).toContain("│ Layout: L preset · +/- cap");
+  });
+
+  it("maps p, z, i, L, +, =, and - to layout actions", async () => {
+    const { component, act, notify, items } = layoutOverlay(true);
+    component.render(160);
+    for (const key of ["p", "z", "i", "L", "+", "=", "-"]) {
+      component.handleInput(key);
+    }
+    await vi.waitFor(() => expect(act).toHaveBeenCalledTimes(7));
+    expect(act.mock.calls.map(([action]) => action)).toEqual([
+      { kind: "promote", item: items[0] },
+      { kind: "park", item: items[0] },
+      { kind: "toggle-pin", item: items[0] },
+      { kind: "cycle-preset" },
+      { kind: "cap", delta: 1 },
+      { kind: "cap", delta: 1 },
+      { kind: "cap", delta: -1 },
+    ]);
+    await vi.waitFor(() =>
+      expect(notify).toHaveBeenCalledWith("did promote", "info"),
+    );
+    // Lowercase l and the existing keys keep their meaning.
+    component.handleInput("l");
+    expect(act).toHaveBeenCalledTimes(7);
+  });
+
+  it("swaps with w on a marked row, then w on the target", async () => {
+    const { component, act, notify, items } = layoutOverlay(true);
+    component.handleInput("w");
+    expect(notify).toHaveBeenCalledWith(
+      "Marked for swap; select another agent and press w.",
+      "info",
+    );
+    expect(component.render(160).join("\n")).toContain(
+      "[slot 1] [pinned] [swap]",
+    );
+    component.handleInput("w");
+    expect(notify).toHaveBeenLastCalledWith("Swap cleared.", "info");
+    expect(act).not.toHaveBeenCalled();
+    component.handleInput("w");
+    component.handleInput("j");
+    component.handleInput("w");
+    await vi.waitFor(() => expect(act).toHaveBeenCalledTimes(1));
+    expect(act).toHaveBeenCalledWith({
+      kind: "swap",
+      a: items[0],
+      b: items[1],
+    });
+    expect(component.render(160).join("\n")).not.toContain("[swap]");
+  });
+
+  it("stays inert while layouts are off", () => {
+    const { component, act, notify } = layoutOverlay(false);
+    const rendered = component.render(160).join("\n");
+    expect(rendered).not.toContain("[slot");
+    expect(rendered).not.toContain("[parked]");
+    expect(rendered).not.toContain("Layout: p promote");
+    for (const key of ["p", "z", "i", "w", "L", "+", "-"]) {
+      component.handleInput(key);
+    }
+    expect(act).not.toHaveBeenCalled();
+    // The keys stay unbound, exactly as without layout support.
+    expect(notify).not.toHaveBeenCalled();
+    expect(component.render(160).join("\n")).toBe(rendered);
+  });
+
+  it("leaves the layout keys unbound without layout controls", () => {
+    const notify = vi.fn();
+    const component = new InteractiveSupervisorComponent({
+      done: vi.fn(),
+      notify,
+      items: () => [
+        {
+          kind: "interactive",
+          state: state("one"),
+          depth: 0,
+          actionable: true,
+        },
+      ],
+    });
+    const before = component.render(160).join("\n");
+    for (const key of ["p", "z", "i", "w", "L", "+", "=", "-"]) {
+      component.handleInput(key);
+    }
+    expect(notify).not.toHaveBeenCalled();
+    expect(component.render(160).join("\n")).toBe(before);
+  });
+
+  it("adds layout lines ahead of lineage warnings", () => {
+    expect(supervisorStatusLines(undefined, "EACCES", ["Layout grid"])).toEqual(
+      ["Layout grid", "⚠ lineage refresh failing: EACCES"],
+    );
+    expect(supervisorStatusLines(undefined, undefined)).toEqual([]);
   });
 });

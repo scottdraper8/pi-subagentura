@@ -187,6 +187,14 @@ The socket setting is consumed by `src/multiplexer-tmux.ts`, which adds
 and an abruptly terminated test process may skip hook cleanup; inspect the
 named server before reusing it.
 
+`test:tmux` also runs the sub-agent layout suites
+(`tests/tmux-layout.integration.test.ts`,
+`tests/tmux-layout-launch.integration.test.ts`, and
+`tests/tmux-layout-viewer.integration.test.ts`). They generate their own
+private `-L` socket per server, never use the default server, and kill each
+server and remove its socket file afterwards. The viewer suite also needs
+`/bin/sh`. See [layouts.md](./layouts.md#testing).
+
 For full Pi and TUI behavior, use `npm run test:tui`. The terminal harness in
 `tests/terminal-e2e/harness.mjs` creates a random per-harness tmux socket and
 session, uses deterministic provider fixtures, and tears down its process

@@ -33,6 +33,7 @@ import {
   shellEscape,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
+import type { Placement } from "./layout-core";
 
 const HERDR_TIMEOUT_MS = 5000;
 const MAX_HERDR_SOCKET_PATH_LENGTH = 4096;
@@ -60,7 +61,7 @@ const MAX_HERDR_PANE_CACHE_ENTRIES = 512;
  */
 const HERDR_PANE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
 
-function isHerdrPaneId(value: unknown): value is string {
+export function isHerdrPaneId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.length <= MAX_HERDR_PANE_ID_LENGTH &&
@@ -550,6 +551,48 @@ interface HerdrPaneProbe {
 /** Monotonic issue counter used to order concurrent probes of one pane. */
 let nextProbeSeq = 0;
 
+export type HerdrSplitPlacement = Extract<
+  Placement,
+  { kind: "split" } | { kind: "split-focused" }
+>;
+
+/**
+ * `pane split` argv for a layout placement. Herdr splits only `right` or
+ * `down`, and its `--ratio` is the anchor's share of the split, so a size
+ * hint for the new pane becomes `1 - size/100`. `--no-focus` keeps focus in
+ * the caller's pane.
+ */
+export function herdrPlacementSplitArgs(
+  placement: HerdrSplitPlacement,
+  parentPaneId: string,
+  cwd: string,
+): string[] {
+  const anchor = requirePaneId(
+    placement.kind === "split" ? placement.anchorPaneId : parentPaneId,
+  );
+  if (placement.direction !== "right" && placement.direction !== "down") {
+    throw new Error("Herdr splits only to the right or down");
+  }
+  const size = placement.sizePercent;
+  if (
+    size !== undefined &&
+    (!Number.isInteger(size) || size < 1 || size > 99)
+  ) {
+    throw new Error("Invalid Herdr placement size");
+  }
+  return [
+    "pane",
+    "split",
+    anchor,
+    "--direction",
+    placement.direction,
+    ...(size === undefined ? [] : ["--ratio", ((100 - size) / 100).toFixed(2)]),
+    "--cwd",
+    cwd,
+    "--no-focus",
+  ];
+}
+
 export class HerdrMultiplexer implements Multiplexer {
   readonly name = "herdr" as const;
   readonly capabilities = MUX_CAPABILITIES.herdr;
@@ -573,6 +616,7 @@ export class HerdrMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string;
+    placement?: Placement;
   }): {
     paneId: string;
     muxTerminalId: string;
@@ -605,7 +649,12 @@ export class HerdrMultiplexer implements Multiplexer {
     // `pane split` takes this id as its first positional, before its flags.
     // Validate it once and use only that binding for the command below.
     const parentPaneId = requirePaneId(parentPane);
-    if (opts.background) {
+    // A layout placement hint, when given, replaces the background choice.
+    const placement =
+      opts.placement?.kind === "default" ? undefined : opts.placement;
+    const hidden =
+      placement === undefined ? opts.background : placement.kind === "hidden";
+    if (hidden) {
       const parent = this.lookupPaneSync(parentPaneId, session);
       if (parent.kind !== "found") {
         throw new Error(
@@ -650,17 +699,19 @@ export class HerdrMultiplexer implements Multiplexer {
       "herdr",
       "pane split",
       "herdr",
-      [
-        "pane",
-        "split",
-        // This positional was validated by `requirePaneId` above.
-        parentPaneId,
-        "--direction",
-        "right",
-        "--cwd",
-        opts.cwd,
-        "--no-focus",
-      ],
+      placement !== undefined && placement.kind !== "hidden"
+        ? herdrPlacementSplitArgs(placement, parentPaneId, opts.cwd)
+        : [
+            "pane",
+            "split",
+            // This positional was validated by `requirePaneId` above.
+            parentPaneId,
+            "--direction",
+            "right",
+            "--cwd",
+            opts.cwd,
+            "--no-focus",
+          ],
       { encoding: "utf8", timeout: 10000, env: herdrEnv(session) },
     );
     const created = parseCreatedPane(output, "pane");

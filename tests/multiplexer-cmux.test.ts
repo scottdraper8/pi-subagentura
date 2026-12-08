@@ -10,7 +10,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CmuxMultiplexer, cmuxLaunchContext } from "../src/multiplexer-cmux";
+import {
+  CmuxMultiplexer,
+  cmuxLaunchContext,
+  cmuxNeutralSplitFailed,
+} from "../src/multiplexer-cmux";
+import { CmuxLayoutAdapter } from "../src/layout-adapters/cmux";
 import * as cmuxModule from "../src/multiplexer-cmux";
 import {
   cancelInteractiveDescendantByState,
@@ -138,6 +143,8 @@ async function startSocketServer(
     hideChildForLists?: number;
     createdSurfaceListDelayMs?: number;
     createdSurfaceListFault?: "type" | "workspace" | "malformed" | "rpc";
+    splitStealsFocus?: boolean;
+    reportFocus?: boolean;
   } = {},
 ): Promise<void> {
   rootDir = mkdtempSync(join(tmpdir(), "pi-cmux-'"));
@@ -388,6 +395,185 @@ describe("cmux local-socket backend", () => {
       expect(request?.params).not.toHaveProperty("initial_input");
     },
   );
+
+  it("honors layout placement hints and keeps unhinted requests unchanged", async () => {
+    await startSocketServer();
+    const mux = new CmuxMultiplexer();
+    const context = cmuxLaunchContext();
+    const base = { context, name: "child", cwd: "/tmp/project" };
+    // The fixture allocates one child id, so close it between launches.
+    const created = (): Record<string, unknown> | undefined => {
+      mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+      return requests()
+        .filter(
+          (request) =>
+            request.method === "surface.split" ||
+            request.method === "surface.create",
+        )
+        .map((request) => ({
+          method: request.method,
+          ...(request.params as Record<string, unknown>),
+        }))
+        .at(-1);
+    };
+
+    await mux.createPane({ ...base, background: false });
+    const unhinted = created();
+    await mux.createPane({
+      ...base,
+      background: false,
+      placement: { kind: "default" },
+    });
+    expect(created()).toEqual(unhinted);
+
+    await mux.createPane({
+      ...base,
+      background: false,
+      placement: {
+        kind: "split",
+        anchorPaneId: PARENT_SURFACE_ID,
+        direction: "down",
+        sizePercent: 40,
+      },
+    });
+    expect(created()).toEqual({
+      method: "surface.split",
+      workspace_id: WORKSPACE_ID,
+      surface_id: PARENT_SURFACE_ID,
+      direction: "down",
+      focus: false,
+      working_directory: "/tmp/project",
+    });
+
+    await mux.createPane({
+      ...base,
+      background: false,
+      placement: { kind: "split-focused", direction: "left" },
+    });
+    expect(created()).toMatchObject({
+      method: "surface.split",
+      surface_id: PARENT_SURFACE_ID,
+      direction: "left",
+      focus: false,
+    });
+
+    await mux.createPane({
+      ...base,
+      background: false,
+      placement: { kind: "hidden" },
+    });
+    expect(created()).toMatchObject({
+      method: "surface.create",
+      pane_id: PARENT_PANE_ID,
+      focus: false,
+    });
+
+    const sent = requests().length;
+    await expect(
+      mux.createPane({
+        ...base,
+        background: false,
+        placement: {
+          kind: "split",
+          anchorPaneId: "00000000-0000-4000-8000-000000000000",
+          direction: "right",
+        },
+      }),
+    ).rejects.toThrow("placement anchor");
+    expect(
+      requests()
+        .slice(sent)
+        .some((request) => request.method === "surface.split"),
+    ).toBe(false);
+  });
+
+  describe("focus after a placed split", () => {
+    const NEUTRAL_METHODS = [...SOCKET_METHODS, "surface.split_off"];
+    const placed = {
+      kind: "split",
+      anchorPaneId: PARENT_SURFACE_ID,
+      direction: "down",
+    } as const;
+    const launch = async (
+      mux: CmuxMultiplexer,
+      placement?: Parameters<CmuxMultiplexer["createPane"]>[0]["placement"],
+    ) => {
+      await mux.createPane({
+        context: cmuxLaunchContext(),
+        name: "child",
+        cwd: "/tmp/project",
+        background: false,
+        ...(placement === undefined ? {} : { placement }),
+      });
+      const methods = requests().map((request) => request.method);
+      const split = methods.lastIndexOf("surface.split");
+      mux.killPane(CHILD_SURFACE_ID, WORKSPACE_ID, socketPath);
+      return requests().slice(split);
+    };
+    const adapterCaps = () =>
+      new CmuxLayoutAdapter().capabilities({
+        mux: "cmux",
+        hostPaneId: PARENT_SURFACE_ID,
+        server: socketPath,
+        session: WORKSPACE_ID,
+      });
+
+    it("keeps anchored placement when the caller keeps focus", async () => {
+      await startSocketServer(NEUTRAL_METHODS);
+      const after = await launch(new CmuxMultiplexer(), placed);
+      expect(after.map((request) => request.method)).toContain(
+        "system.identify",
+      );
+      expect(after.map((request) => request.method)).not.toContain(
+        "surface.focus",
+      );
+      expect(cmuxNeutralSplitFailed(socketPath)).toBe(false);
+      expect((await adapterCaps()).placement).toBe("anchor");
+    });
+
+    it("returns focus and latches placement off when a split takes focus", async () => {
+      await startSocketServer(NEUTRAL_METHODS, { splitStealsFocus: true });
+      const mux = new CmuxMultiplexer();
+      expect((await adapterCaps()).placement).toBe("anchor");
+      const after = await launch(mux, placed);
+      expect(
+        after.find((request) => request.method === "surface.focus")?.params,
+      ).toEqual({ workspace_id: WORKSPACE_ID, surface_id: PARENT_SURFACE_ID });
+      expect(cmuxNeutralSplitFailed(socketPath)).toBe(true);
+      expect(await adapterCaps()).toMatchObject({
+        placement: "none",
+        directions: [],
+        focusNeutral: false,
+        observe: "membership",
+      });
+      // Later split hints on this server launch like unhinted splits.
+      const unhinted = await launch(mux);
+      const hinted = await launch(mux, placed);
+      expect(hinted[0]!.params).toEqual(unhinted[0]!.params);
+      expect(hinted[0]!.params).toMatchObject({ focus: true });
+    });
+
+    it("latches placement off when focus cannot be confirmed", async () => {
+      await startSocketServer(NEUTRAL_METHODS, { reportFocus: false });
+      const after = await launch(new CmuxMultiplexer(), placed);
+      expect(after.map((request) => request.method)).not.toContain(
+        "surface.focus",
+      );
+      expect(cmuxNeutralSplitFailed(socketPath)).toBe(true);
+    });
+
+    it("leaves unhinted launches unchecked and unlatched", async () => {
+      await startSocketServer(NEUTRAL_METHODS, { splitStealsFocus: true });
+      const after = await launch(new CmuxMultiplexer());
+      expect(after.map((request) => request.method)).not.toContain(
+        "surface.focus",
+      );
+      expect(after.map((request) => request.method)).not.toContain(
+        "system.identify",
+      );
+      expect(cmuxNeutralSplitFailed(socketPath)).toBe(false);
+    });
+  });
 
   it.each([true, false])(
     "rechecks the same workspace without reallocating a child (background=%s)",

@@ -68,6 +68,7 @@ import {
   resolveLiveSessionScope,
 } from "./session-scope";
 import { isAgentListHidden } from "./settings";
+import { notifyLayoutChange } from "./layout-hooks";
 import {
   captureTelemetry,
   type TelemetryErrorCategory,
@@ -1099,6 +1100,9 @@ async function runPollArtifactChanges(
     // Queue state and its advanced byte cursor reach disk atomically. A crash
     // before this write replays the old cursor; deterministic delivery ids dedupe it.
     persistPolledStates(persistedStates);
+    // One layout run per tick sees this tick's status changes and re-reads
+    // the layout settings; a no-op without a layout controller.
+    notifyLayoutChange(owner, "tick");
     // One clock for both widgets so their coarse elapsed buckets stay aligned.
     const now = Date.now();
     const widgetRows = projectActivityWidgetRows(ui, owner, now);

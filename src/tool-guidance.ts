@@ -14,7 +14,13 @@ export function registerToolWithDefaultGuidance<
   TParams extends TSchema,
   TDetails = unknown,
   TState = unknown,
->(pi: ExtensionAPI, tool: ToolDefinition<TParams, TDetails, TState>): void {
+>(
+  pi: ExtensionAPI,
+  tool: ToolDefinition<TParams, TDetails, TState>,
+  onRegistered?: (
+    registered: ToolDefinition<TParams, TDetails, TState>,
+  ) => void,
+): void {
   const executeWithTelemetry = withOperationTelemetry(
     pi,
     "tool",
@@ -22,7 +28,7 @@ export function registerToolWithDefaultGuidance<
     tool.execute,
     2,
   );
-  pi.registerTool({
+  const registered: ToolDefinition<TParams, TDetails, TState> = {
     ...tool,
     description: `${tool.description}\n${TOOL_DEFAULT_GUIDANCE}`,
     execute(toolCallId, args, signal, onUpdate, ctx) {
@@ -48,5 +54,28 @@ export function registerToolWithDefaultGuidance<
       component.addChild(new Text(theme.fg("toolOutput", parameters), 0, 0));
       return component;
     },
-  });
+  };
+  pi.registerTool(registered);
+  let definitions = registeredDefinitions.get(pi);
+  if (definitions === undefined) {
+    definitions = new Map();
+    registeredDefinitions.set(pi, definitions);
+  }
+  definitions.set(tool.name, registered as ToolDefinition<any, any, any>);
+}
+
+const registeredDefinitions = new WeakMap<
+  ExtensionAPI,
+  Map<string, ToolDefinition<any, any, any>>
+>();
+
+/**
+ * The definition last registered for `name` on `pi`, wrappers included, so
+ * a caller can re-register it with different parameter text.
+ */
+export function registeredToolDefinition(
+  pi: ExtensionAPI,
+  name: string,
+): ToolDefinition<any, any, any> | undefined {
+  return registeredDefinitions.get(pi)?.get(name);
 }

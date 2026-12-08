@@ -8,6 +8,13 @@
  * **Type** — `SubagentDetails`: discriminated-union partial-result type surfaced
  * to the parent session's message renderer.
  *
+ * **Function** — `registerSubagentLayoutPreset`: registers a declarative
+ * sub-agent layout preset and returns its unregister function.
+ *
+ * **Class** — `LayoutPresetRegistrationError`: what
+ * `registerSubagentLayoutPreset` throws for an invalid or reserved preset;
+ * `errors` holds the validation codes and field names.
+ *
  * ## Internal / testing re-exports
  *
  * The named exports below are re-exported from implementation modules for test
@@ -54,6 +61,9 @@ import { registerChildProtocol } from "./child-protocol";
 import { registerCancelAllFlows } from "./cancel-all-flows-registration";
 import { renderSubagentNotify } from "./rendering";
 import { registerInteractiveSupervisor } from "./interactive-supervisor-registration";
+import { registerLayoutPresetEvents } from "./layout-config";
+import { registerLayoutCommand } from "./layout-command";
+import { registerLayoutViewers } from "./layout-viewer";
 import {
   type OrchestratorSplitMode,
   readOrchestratorSplitMode,
@@ -63,6 +73,14 @@ import {
   acquireRuntimeSpawnTreeContext,
   LINEAGE_BOOTSTRAP_ENV,
 } from "./spawn-tree-context";
+/**
+ * Register a declarative sub-agent layout preset from another extension.
+ * Returns an unregister function; throws on an invalid or reserved preset.
+ */
+export {
+  LayoutPresetRegistrationError,
+  registerSubagentLayoutPreset,
+} from "./layout-config";
 /** @internal Session-rehydration helper used by session-handlers.ts */
 export { rehydrateInteractiveSubagents } from "./rehydrate";
 /**
@@ -325,6 +343,7 @@ export default function (pi: ExtensionAPI) {
     );
   }
   registerExtensionSettings(pi);
+  registerLayoutPresetEvents(pi);
   pi.registerFlag("orchestrator", {
     description: "Append the bundled orchestration system prompt",
     type: "boolean",
@@ -372,6 +391,8 @@ export default function (pi: ExtensionAPI) {
   registerInProcessMaintenanceTools(pi, sessionScope);
   // ── Cancel-all-flows shortcut and command ──────────────────────
   registerCancelAllFlows(pi, sessionScope);
+  registerLayoutCommand(pi, sessionScope);
+  registerLayoutViewers();
 }
 
 /**

@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { debugLog } from "./helpers";
+import { notifyLayoutChange } from "./layout-hooks";
 import {
   isSessionOwnerLive,
   resolveLiveSessionScope,
@@ -668,10 +669,12 @@ export function startWorkflowJob(
       if (executionMode === "sync" && workflowJobRegistry.get(id) === state) {
         workflowJobRegistry.delete(id);
       }
+      notifyLayoutChange(owner, "job");
     });
   // Don't crash the process on an unobserved rejection before get_workflow_result is called.
   state.promise.catch(() => {});
   workflowJobRegistry.set(id, state);
+  notifyLayoutChange(owner, "job");
   return state;
 }
 

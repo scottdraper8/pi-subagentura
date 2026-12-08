@@ -105,6 +105,7 @@ import {
 import {
   createDescendantSpawnTreeContext,
   defaultSpawnTreeSessionRoot,
+  parseSpawnTreeContext,
   LINEAGE_BOOTSTRAP_ENV,
   retireLineageBootstraps,
   writeLineageBootstrap,
@@ -115,6 +116,13 @@ import {
   writeChildArtifactBootstrap,
 } from "./child-artifact-ownership";
 import { TELEMETRY_ENV } from "./settings";
+import type { Placement, VisibilityRequest } from "./layout-core";
+import { notifyLayoutChange } from "./layout-hooks";
+import {
+  prepareLaunchLayout,
+  type LaunchLayout,
+  type LaunchLayoutReservation,
+} from "./layout-runtime";
 import {
   captureTelemetry,
   sanitizeTelemetryModel,
@@ -325,6 +333,10 @@ export interface InteractiveSubagentState {
   completionTombstoneAt?: number;
   /** Required for coordinated grouped completion. */
   completionGroupId?: string;
+  /** Runtime-only: the launch's visibility request to an active layout. */
+  layoutVisibility?: VisibilityRequest;
+  /** Runtime-only: an active layout placed this pane at launch. */
+  layoutManaged?: boolean;
 }
 
 interface InteractiveCreatedTelemetry {
@@ -351,6 +363,7 @@ export function registerInteractiveSubagentState(
   if (!scope) return;
   state.sessionOwner = sessionOwner(scope);
   scope.interactiveStates.set(state.id, state);
+  notifyLayoutChange(state.sessionOwner, "registered");
 }
 
 /** Remove the same state object from its owning session registry. */
@@ -368,6 +381,7 @@ export function removeInteractiveSubagentState(
   }
   scope.interactiveStates.delete(state.id);
   clearRuntimeFailureEpisodes(state.artifactDir);
+  notifyLayoutChange(owner, "removed");
   return true;
 }
 
@@ -613,7 +627,27 @@ export function captureInteractiveSubagentCreatedTelemetry(
   });
 }
 
-export async function launchInteractiveSubagent(params: {
+function isLayoutPlacement(placement: Placement | undefined): boolean {
+  return placement !== undefined && placement.kind !== "default";
+}
+
+/** The launch's layout reservation, released once the launch settles. */
+interface LaunchLayoutLease {
+  reservation?: LaunchLayoutReservation;
+}
+
+export function launchInteractiveSubagent(
+  params: InteractiveLaunchParams,
+): Promise<InteractiveSubagentState> {
+  // The reservation wraps the whole launch: a failed launch releases its
+  // slot, and a bound one stays protected until the registry reports it.
+  const lease: LaunchLayoutLease = {};
+  return launchWithLayoutLease(lease, params).finally(() =>
+    lease.reservation?.release(),
+  );
+}
+
+export interface InteractiveLaunchParams {
   name: string;
   task: string;
   persona?: string;
@@ -670,7 +704,12 @@ export async function launchInteractiveSubagent(params: {
   /** Caller-observed attempt start; direct callers default to launcher entry. */
   spawnRequestedAt?: number;
   signal?: AbortSignal;
-}): Promise<InteractiveSubagentState> {
+}
+
+async function launchWithLayoutLease(
+  lease: LaunchLayoutLease,
+  params: InteractiveLaunchParams,
+): Promise<InteractiveSubagentState> {
   const completionPolicy = params.completionPolicy ?? "each";
   const spawnStartedAt = params.spawnRequestedAt ?? Date.now();
   let spawnFailureReported = false;
@@ -756,7 +795,6 @@ export async function launchInteractiveSubagent(params: {
     throw error;
   }
   let artifactOwnerSessionId: string | undefined;
-  const background = params.background !== false; // default true (hidden)
   // Parse-don't-validate: callers must hand us an already-parsed context.
   const spawnTreeContext = params.spawnTreeContext;
   const parentAgentId = spawnTreeContext?.currentAgentId;
@@ -992,6 +1030,27 @@ export async function launchInteractiveSubagent(params: {
     }
   }
 
+  // An active layout decides where the pane goes. Only a managed launch
+  // waits (boundedly) for its controller; unmanaged launches keep today's
+  // pane arguments exactly. Layout never fails a launch.
+  const pendingLayout = prepareLaunchLayout({
+    scope: liveScope,
+    owner: artifactOwnerSessionId,
+    context: muxContext,
+    background: params.background,
+    workflow: params.completionOwner === "workflow",
+    spawnTreeContext,
+    cwd: stateCwd,
+  });
+  let launchLayout: LaunchLayout;
+  if (pendingLayout instanceof Promise) {
+    launchLayout = await pendingLayout;
+    assertLaunchCurrent(mux.name);
+  } else {
+    launchLayout = pendingLayout;
+  }
+  const layoutReservation = launchLayout.reserve(id);
+  lease.reservation = layoutReservation;
   // Create the pane FIRST (so we have a target for the launch script to attach
   // to). If any later step throws, try to kill the orphan pane and rethrow.
   let paneId: string;
@@ -1001,17 +1060,21 @@ export async function launchInteractiveSubagent(params: {
   let muxServer: string | undefined;
   let waitedForAllocation = false;
   try {
-    const allocation = mux.createPane({
-      name: params.name,
-      cwd,
-      background,
-      context: muxContext,
-      windowName: safeSegment(params.name),
-      id,
-    });
+    const allocation = layoutReservation.create((placement?: Placement) =>
+      mux.createPane({
+        name: params.name,
+        cwd,
+        background: launchLayout.background,
+        context: muxContext,
+        windowName: safeSegment(params.name),
+        id,
+        ...(placement === undefined ? {} : { placement }),
+      }),
+    );
     waitedForAllocation = allocation instanceof Promise;
     const created =
       allocation instanceof Promise ? await allocation : allocation;
+    layoutReservation.bind(created);
     paneId = created.paneId;
     muxTerminalId = created.muxTerminalId;
     windowName = created.windowName;
@@ -1183,13 +1246,16 @@ export async function launchInteractiveSubagent(params: {
   }
   if (spawnTreeContext) {
     try {
+      const childContext = createDescendantSpawnTreeContext(
+        spawnTreeContext,
+        id,
+        paths.artifactDir,
+      );
       lineageBootstrapPath = writeLineageBootstrap(
         paths.artifactDir,
-        createDescendantSpawnTreeContext(
-          spawnTreeContext,
-          id,
-          paths.artifactDir,
-        ),
+        launchLayout.managesChild
+          ? parseSpawnTreeContext({ ...childContext, layoutManaged: true })
+          : childContext,
       );
     } catch (err) {
       reportSpawnFailure(
@@ -1319,6 +1385,14 @@ export async function launchInteractiveSubagent(params: {
     telemetryDepth: telemetryMetadata?.depth,
     telemetryDepthBucket: telemetryMetadata?.depthBucket,
     telemetryModel: telemetryMetadata?.model,
+    ...(launchLayout.visibility === undefined
+      ? {}
+      : {
+          layoutVisibility: launchLayout.visibility,
+          // What the pane actually got: a failed placed creation falls back
+          // to the launch's own placement, which the layout did not choose.
+          layoutManaged: isLayoutPlacement(layoutReservation.applied()),
+        }),
   };
   if (telemetryMetadata && telemetry) {
     interactiveCreatedTelemetry.set(state, {
@@ -1357,6 +1431,7 @@ export async function launchInteractiveSubagent(params: {
   if (telemetryMetadata && !params.deferAgentCreatedTelemetry) {
     captureInteractiveSubagentCreatedTelemetry(state);
   }
+  launchLayout.launched(state);
   return state;
 }
 
@@ -1640,6 +1715,7 @@ export function cancelInteractiveSubagent(
   state.cancellationSnapshot = snapshot;
 
   cancelInteractivePane(state, { origin: source });
+  notifyLayoutChange(state.sessionOwner, "cancelled");
   return state;
 }
 

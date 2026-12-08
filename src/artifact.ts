@@ -2453,6 +2453,7 @@ function withStateFileLock<T>(
   lock: string,
   deadline: number,
   action: () => T,
+  label: string,
 ): T {
   const ownerMetadata = JSON.stringify({
     pid: process.pid,
@@ -2482,15 +2483,20 @@ function withStateFileLock<T>(
       }
       if (error?.code !== "EEXIST") throw error;
       if (Date.now() >= deadline)
-        throw new Error(`timed out acquiring interactive state lock: ${lock}`);
+        throw new Error(`timed out acquiring ${label}: ${lock}`);
       try {
         if (isStateLockRecoverable(lock)) {
           // Recover crashed reclaimers under the next claim rather than deleting
           // their claim without serialization. Live owners are never reclaimed.
-          withStateFileLock(`${lock}.recovery`, deadline, () => {
-            // The owner may have changed while waiting for the recovery claim.
-            if (isStateLockRecoverable(lock)) unlinkSync(lock);
-          });
+          withStateFileLock(
+            `${lock}.recovery`,
+            deadline,
+            () => {
+              // The owner may have changed while waiting for the recovery claim.
+              if (isStateLockRecoverable(lock)) unlinkSync(lock);
+            },
+            `${label} recovery claim`,
+          );
           continue;
         }
       } catch (recoveryError: any) {
@@ -2508,10 +2514,35 @@ function withStateFileLock<T>(
 }
 
 export function withInteractiveStateLock<T>(cwd: string, action: () => T): T {
+  return withProjectStateLock(
+    cwd,
+    "subagentura-state.lock",
+    action,
+    "interactive state lock",
+  );
+}
+
+/**
+ * Run `action` under a `<cwd>/.pi/<lockName>` lock with the same protocol as
+ * the interactive state file: exclusive create, owner metadata, recovery of
+ * dead or expired owners, and a bounded wait.
+ */
+export function withProjectStateLock<T>(
+  cwd: string,
+  lockName: string,
+  action: () => T,
+  /** Names the lock in the timeout error. */
+  label: string = lockName,
+): T {
   const piDir = join(cwd, ".pi");
-  const lock = join(piDir, "subagentura-state.lock");
+  const lock = join(piDir, lockName);
   mkdirSync(piDir, { recursive: true, mode: 0o700 });
-  return withStateFileLock(lock, Date.now() + STATE_LOCK_TIMEOUT_MS, action);
+  return withStateFileLock(
+    lock,
+    Date.now() + STATE_LOCK_TIMEOUT_MS,
+    action,
+    label,
+  );
 }
 
 function writeInteractiveStatesUnlocked(

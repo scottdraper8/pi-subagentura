@@ -122,6 +122,13 @@ export const CancelParams = Type.Object({
   }),
 });
 
+export const INTERACTIVE_BACKGROUND_DESCRIPTION =
+  "Spawn the sub-agent in a detached named window (hidden from your mux layout) instead of a visible horizontal split. Default true. Pass background: false for a side-by-side split you can watch in real time.";
+
+/** `background` text while a sub-agent layout manages the parent's window. */
+export const INTERACTIVE_LAYOUT_BACKGROUND_DESCRIPTION =
+  "A sub-agent layout is active and decides where sub-agents appear. Omit background to let the layout place the sub-agent in a visible slot or park it out of view. Pass background: true to start it hidden; the user can still promote it into the layout. Pass background: false only when the user asks to watch this sub-agent; the layout gives it priority for a visible slot.";
+
 const InteractiveSpawnFields = Type.Object({
   name: Type.Optional(
     Type.String({
@@ -179,8 +186,7 @@ const InteractiveSpawnFields = Type.Object({
   ),
   background: Type.Optional(
     Type.Boolean({
-      description:
-        "Spawn the sub-agent in a detached named window (hidden from your mux layout) instead of a visible horizontal split. Default true. Pass background: false for a side-by-side split you can watch in real time.",
+      description: INTERACTIVE_BACKGROUND_DESCRIPTION,
     }),
   ),
   completionPolicy: Type.Optional(
@@ -292,3 +298,26 @@ export const InteractiveParams = exposeProviderObjectShape(
   }),
   InteractiveProviderFields,
 );
+
+const InteractiveLayoutBackground = Type.Optional(
+  Type.Boolean({ description: INTERACTIVE_LAYOUT_BACKGROUND_DESCRIPTION }),
+);
+const InteractiveLayoutSpawnFields = Type.Object({
+  ...InteractiveSpawnFields.properties,
+  background: InteractiveLayoutBackground,
+});
+Object.assign(InteractiveLayoutSpawnFields, {
+  dependentRequired: { routingAliases: ["routingDescription"] },
+});
+
+/** `InteractiveParams` with the `background` text for an active layout. */
+export const InteractiveLayoutParams: typeof InteractiveParams =
+  exposeProviderObjectShape(
+    Type.Intersect([InteractiveLayoutSpawnFields, InteractiveContextMode], {
+      unevaluatedProperties: false,
+    }),
+    Type.Object({
+      ...InteractiveProviderFields.properties,
+      background: InteractiveLayoutBackground,
+    }),
+  ) as typeof InteractiveParams;

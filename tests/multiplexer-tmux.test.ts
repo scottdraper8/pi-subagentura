@@ -242,6 +242,161 @@ describe("multiplexer-tmux", () => {
     expect(sw).toContain("%9");
   });
 
+  describe("createPane layout placement", () => {
+    async function createWith(
+      placement: import("../src/layout-core").Placement | undefined,
+      background = false,
+    ): Promise<{
+      calls: string[][];
+      result: { paneId: string; windowName?: string };
+    }> {
+      process.env.TMUX = "/tmp/tmux-1000/default,12345,0";
+      process.env.TMUX_PANE = "%1";
+      const calls: string[][] = [];
+      installMockExec((args) => {
+        calls.push(args);
+        if (args[0] === "split-window" || args[0] === "new-window") {
+          return `${MOCK_PANE_ID}\n`;
+        }
+        if (args[0] === "display-message") return MOCK_LOCATION;
+        return "";
+      });
+      const { TmuxMultiplexer } = await importFresh<
+        typeof import("../src/multiplexer-tmux")
+      >("../src/multiplexer-tmux");
+      const result = new TmuxMultiplexer().createPane({
+        name: "Demo",
+        cwd: "/tmp",
+        background,
+        parentPane: "%5",
+        ...(placement === undefined ? {} : { placement }),
+      });
+      return { calls, result };
+    }
+
+    it("splits the anchor focus-neutrally in the hinted direction and size", async () => {
+      const { calls, result } = await createWith(
+        { kind: "split", anchorPaneId: "%7", direction: "up", sizePercent: 30 },
+        true,
+      );
+      expect(calls.find((a) => a[0] === "split-window")).toEqual([
+        ...["split-window", "-d", "-v", "-b", "-t", "%7", "-l", "30%"],
+        ...["-P", "-F", "#{pane_id}", "-c", "/tmp"],
+      ]);
+      expect(calls.some((a) => a[0] === "new-window")).toBe(false);
+      expect(result.windowName).toBeUndefined();
+      expect(calls.find((a) => a[0] === "select-pane")).toContain("-T");
+    });
+
+    it("maps every direction and anchors split-focused to the parent pane", async () => {
+      const right = await createWith({
+        kind: "split-focused",
+        direction: "right",
+      });
+      expect(right.calls.find((a) => a[0] === "split-window")).toEqual([
+        ...["split-window", "-d", "-h", "-t", "%5"],
+        ...["-P", "-F", "#{pane_id}", "-c", "/tmp"],
+      ]);
+      const left = await createWith({
+        kind: "split",
+        anchorPaneId: "%2",
+        direction: "left",
+      });
+      expect(
+        left.calls.find((a) => a[0] === "split-window")!.slice(0, 6),
+      ).toEqual(["split-window", "-d", "-h", "-b", "-t", "%2"]);
+      const down = await createWith({
+        kind: "split",
+        anchorPaneId: "%2",
+        direction: "down",
+      });
+      expect(
+        down.calls.find((a) => a[0] === "split-window")!.slice(0, 5),
+      ).toEqual(["split-window", "-d", "-v", "-t", "%2"]);
+    });
+
+    it("creates the host's parking window for hidden panes, then shares it", async () => {
+      const { calls, result } = await createWith({ kind: "hidden" }, false);
+      expect(calls.find((a) => a[0] === "new-window")).toEqual([
+        ...["new-window", "-d", "-t", "=main:", "-n", "subagents"],
+        ...["-P", "-F", "#{pane_id}", "-c", "/tmp"],
+      ]);
+      expect(calls).toContainEqual([
+        ...["set-option", "-w", "-t", MOCK_PANE_ID],
+        ...["@pi_subagentura_parking", "%5"],
+      ]);
+      expect(calls.some((a) => a[0] === "split-window")).toBe(false);
+      // Shared windows are addressed by pane, not by window name.
+      expect(result.windowName).toBeUndefined();
+      const listing = calls.find((a) => a[0] === "list-panes")!;
+      expect(listing.slice(0, 4)).toEqual(["list-panes", "-s", "-t", "%5"]);
+    });
+
+    it("splits hidden panes into the existing parking window", async () => {
+      process.env.TMUX = "/tmp/tmux-1000/default,12345,0";
+      const calls: string[][] = [];
+      installMockExec((args) => {
+        calls.push(args);
+        if (args[0] === "list-panes") {
+          return [
+            "@1\t%5\t100\t40\t0",
+            "@2\t%7\t80\t20\t1",
+            "@2\t%8\t80\t19\t1",
+            "@3\t%9\t80\t40\t0",
+          ].join("\n");
+        }
+        if (args[0] === "split-window") return `${MOCK_PANE_ID}\n`;
+        if (args[0] === "display-message") return MOCK_LOCATION;
+        return "";
+      });
+      const { TmuxMultiplexer } = await importFresh<
+        typeof import("../src/multiplexer-tmux")
+      >("../src/multiplexer-tmux");
+      const result = new TmuxMultiplexer().createPane({
+        name: "Demo",
+        cwd: "/tmp",
+        background: true,
+        parentPane: "%5",
+        placement: { kind: "hidden" },
+      });
+      expect(result.paneId).toBe(MOCK_PANE_ID);
+      expect(calls.find((a) => a[0] === "split-window")).toEqual([
+        ...["split-window", "-d", "-h", "-t", "%7"],
+        ...["-P", "-F", "#{pane_id}", "-c", "/tmp"],
+        ...[";", "select-layout", "-t", "@2", "tiled"],
+      ]);
+      expect(calls.some((a) => a[0] === "new-window")).toBe(false);
+    });
+
+    it("keeps today's argv without a hint or with the default hint", async () => {
+      const plain = await createWith(undefined);
+      const fallback = await createWith({ kind: "default" });
+      expect(fallback.calls).toEqual(plain.calls);
+      expect(plain.calls.find((a) => a[0] === "split-window")).toEqual([
+        ...["split-window", "-d", "-h", "-P", "-t", "%5"],
+        ...["-F", "#{pane_id}", "-c", "/tmp"],
+      ]);
+    });
+
+    it("rejects malformed anchors and sizes before running tmux", async () => {
+      await expect(
+        createWith({
+          kind: "split",
+          anchorPaneId: "-t;kill",
+          direction: "down",
+        }),
+      ).rejects.toThrow("Invalid tmux placement anchor");
+      await expect(
+        createWith({
+          kind: "split",
+          anchorPaneId: "%2",
+          direction: "down",
+          sizePercent: 100,
+        }),
+      ).rejects.toThrow("Invalid tmux placement size");
+    });
+  });
+
   it("cleans up a created pane when its session cannot be derived", async () => {
     process.env.TMUX = "/tmp/tmux-1000/default,12345,0";
     const calls: string[][] = [];

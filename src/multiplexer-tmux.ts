@@ -32,6 +32,7 @@ import type {
   PaneLiveness,
   PaneRef,
 } from "./multiplexer-contracts";
+import type { Placement } from "./layout-core";
 import {
   validateMuxLaunchContext,
   isMuxSocketPath,
@@ -45,6 +46,8 @@ import {
   sanitizeViewerTitle,
   shellEscape,
   spawnNativeViewer,
+  TMUX_PARKING_WINDOW_NAME,
+  TMUX_PARKING_WINDOW_OPTION,
 } from "./multiplexer-contracts";
 
 /**
@@ -112,6 +115,70 @@ function parsePaneListing(output: string): ReadonlySet<string> {
     throw new Error("Malformed tmux pane listing");
   }
   return new Set(paneIds);
+}
+
+export { TMUX_PARKING_WINDOW_NAME, TMUX_PARKING_WINDOW_OPTION };
+
+/** The pane a layout places relative to, if it is a valid tmux pane id. */
+function hostPaneOf(
+  opts: { parentPane?: string },
+  context: MuxLaunchContext | undefined,
+): string | undefined {
+  const pane =
+    context?.kind === "attached"
+      ? context.paneId
+      : (opts.parentPane ?? process.env.TMUX_PANE);
+  return pane !== undefined && /^%\d+$/.test(pane) ? pane : undefined;
+}
+
+export type SplitPlacement = Extract<
+  Placement,
+  { kind: "split" } | { kind: "split-focused" }
+>;
+
+/**
+ * `split-window` argv for a layout placement: detached (`-d`, so focus stays
+ * put), anchored to the hinted pane or, for `split-focused`, the parent pane.
+ */
+export function tmuxPlacementSplitArgs(
+  placement: SplitPlacement,
+  opts: { cwd: string; parentPane?: string },
+  context: MuxLaunchContext | undefined,
+): string[] {
+  const anchor =
+    placement.kind === "split"
+      ? placement.anchorPaneId
+      : context?.kind === "attached"
+        ? context.paneId
+        : (opts.parentPane ?? process.env.TMUX_PANE);
+  if (anchor !== undefined && !/^%\d+$/.test(anchor)) {
+    throw new Error("Invalid tmux placement anchor");
+  }
+  const size = placement.sizePercent;
+  if (
+    size !== undefined &&
+    (!Number.isInteger(size) || size < 1 || size > 99)
+  ) {
+    throw new Error("Invalid tmux placement size");
+  }
+  const direction = {
+    right: ["-h"],
+    left: ["-h", "-b"],
+    down: ["-v"],
+    up: ["-v", "-b"],
+  }[placement.direction];
+  return [
+    "split-window",
+    "-d",
+    ...direction,
+    ...(anchor === undefined ? [] : ["-t", anchor]),
+    ...(size === undefined ? [] : ["-l", `${size}%`]),
+    "-P",
+    "-F",
+    "#{pane_id}",
+    "-c",
+    opts.cwd,
+  ];
 }
 
 export class TmuxMultiplexer implements Multiplexer {
@@ -254,6 +321,7 @@ export class TmuxMultiplexer implements Multiplexer {
     parentPane?: string;
     windowName?: string;
     id?: string; // sub-agent id (8 hex); used for the relaxed-path unique session name
+    placement?: Placement;
   }): {
     paneId: string;
     windowName?: string;
@@ -339,10 +407,20 @@ export class TmuxMultiplexer implements Multiplexer {
       };
     }
 
-    // Standard path: parent is in tmux.
+    // Standard path: parent is in tmux. A layout placement hint, when given,
+    // replaces the background/parent choice.
+    const placement =
+      opts.placement?.kind === "default" ? undefined : opts.placement;
+    const hidden =
+      placement === undefined ? opts.background : placement.kind === "hidden";
     let paneId: string;
     let windowName: string | undefined;
-    if (opts.background) {
+    const parkingParent =
+      placement?.kind === "hidden" ? hostPaneOf(opts, context) : undefined;
+    if (parkingParent !== undefined) {
+      // Shared windows are addressed by pane, so no window name is returned.
+      paneId = this.createParked(parkingParent, opts.name, opts.cwd);
+    } else if (hidden) {
       // Spawn in a new detached window — invisible to the user until they
       // select it. Each background sub-agent gets its own named window
       // so they don't clobber each other in the tmux window list.
@@ -370,6 +448,14 @@ export class TmuxMultiplexer implements Multiplexer {
           "-c",
           opts.cwd,
         ]),
+        { encoding: "utf8", timeout: 10000 },
+      ).trim();
+    } else if (placement !== undefined && placement.kind !== "hidden") {
+      paneId = execMuxOrThrow(
+        "tmux",
+        "split-window",
+        "tmux",
+        this.withSocket(tmuxPlacementSplitArgs(placement, opts, context)),
         { encoding: "utf8", timeout: 10000 },
       ).trim();
     } else {
@@ -418,8 +504,8 @@ export class TmuxMultiplexer implements Multiplexer {
         cause: error,
       });
     }
-    if (!opts.background) {
-      // Pane title is cosmetic and the new window already shows `name`.
+    if (!hidden || parkingParent !== undefined) {
+      // Pane title is cosmetic; a dedicated window already shows `name`.
       try {
         execFileSync(
           "tmux",
@@ -440,6 +526,96 @@ export class TmuxMultiplexer implements Multiplexer {
       session,
       ...(this.launchContext ? { server: this.createdServer(paneId) } : {}),
     };
+  }
+
+  /**
+   * Hidden layout placement: one shared parking window per host pane, the
+   * same window the layout adapter parks into, created and tagged on first
+   * use. A full parking window falls back to a window of the pane's own.
+   */
+  private createParked(parent: string, name: string, cwd: string): string {
+    const listing = execMuxOrThrow(
+      "tmux",
+      "list-panes",
+      "tmux",
+      this.withSocket([
+        ...["list-panes", "-s", "-t", parent, "-F"],
+        [
+          "#{window_id}",
+          "#{pane_id}",
+          "#{pane_width}",
+          "#{pane_height}",
+          `#{?#{==:#{${TMUX_PARKING_WINDOW_OPTION}},${parent}},1,0}`,
+        ].join("\t"),
+      ]),
+      { encoding: "utf8", timeout: 5000 },
+    );
+    const rows = listing
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .filter((fields) => fields.length === 5 && fields[4] === "1");
+    const window = rows[0]?.[0];
+    if (window === undefined)
+      return this.newParkingWindow(parent, name, cwd, true);
+    const area = (fields: string[]): number =>
+      Number(fields[2]) * Number(fields[3]);
+    const target = rows
+      .filter((fields) => fields[0] === window)
+      .sort((a, b) => area(b) - area(a))[0]!;
+    const wide = Number(target[2]) >= Number(target[3]) * 2;
+    try {
+      const output = execMuxOrThrow(
+        "tmux",
+        "split-window",
+        "tmux",
+        this.withSocket([
+          ...["split-window", "-d", wide ? "-h" : "-v", "-t", target[1]!],
+          ...["-P", "-F", "#{pane_id}", "-c", cwd],
+          ...[";", "select-layout", "-t", window, "tiled"],
+        ]),
+        { encoding: "utf8", timeout: 10000 },
+      );
+      return output.split("\n")[0]!.trim();
+    } catch {
+      // No room left in the parking window; this pane gets its own window.
+      return this.newParkingWindow(parent, name, cwd, false);
+    }
+  }
+
+  private newParkingWindow(
+    parent: string,
+    name: string,
+    cwd: string,
+    tag: boolean,
+  ): string {
+    const session = getPaneLocation(parent, (args) =>
+      this.withSocket(args),
+    ).session;
+    const paneId = execMuxOrThrow(
+      "tmux",
+      "new-window",
+      "tmux",
+      this.withSocket([
+        ...["new-window", "-d", "-t", `=${session}:`],
+        ...["-n", tag ? TMUX_PARKING_WINDOW_NAME : safeSegment(name)],
+        ...["-P", "-F", "#{pane_id}", "-c", cwd],
+      ]),
+      { encoding: "utf8", timeout: 10000 },
+    ).trim();
+    if (!tag || !/^%\d+$/.test(paneId)) return paneId;
+    try {
+      execFileSync(
+        "tmux",
+        this.withSocket([
+          ...["set-option", "-w", "-t", paneId],
+          ...[TMUX_PARKING_WINDOW_OPTION, parent],
+        ]),
+        { stdio: "ignore", timeout: 5000 },
+      );
+    } catch {
+      // Untagged, the window is merely not shared; the pane itself is fine.
+    }
+    return paneId;
   }
 
   getPaneLiveness(

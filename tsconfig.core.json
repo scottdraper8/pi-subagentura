@@ -8,6 +8,9 @@
   "include": [
     "src/identifier-types.ts",
     "src/usage.ts",
+    "src/layout-core.ts",
+    "src/layout-presets.ts",
+    "src/layout-reconciler.ts",
     "types/workflow.d.ts",
     "tests/workflow-types.test-d.ts",
     "typechecks/core.test-d.ts"

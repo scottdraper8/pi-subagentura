@@ -25,8 +25,8 @@ npm run pack:check  # npm pack --dry-run, mirrors the publish step
 The pre-commit hook (`simple-git-hooks` → `lint-staged` → `oxfmt`) formats staged files. The pre-push hook runs the third command across the repository. Install or refresh both with `npm run hooks:install`. Skip either for emergencies with `SKIP_SIMPLE_GIT_HOOKS=1`.
 
 `tsconfig.core.json` incrementally enables `noUncheckedIndexedAccess` and
-`exactOptionalPropertyTypes` for dependency-light identifier and usage modules
-and the public workflow declarations. Additional negative compile-time
+`exactOptionalPropertyTypes` for dependency-light identifier and usage modules,
+the pure layout modules, and the public workflow declarations. Additional negative compile-time
 contracts live in `typechecks/`, outside the ordinary test compilation.
 `tsconfig.worker.json` checks the JavaScript worker and RPC decoder with
 `checkJs`. Keep both checks in the mandatory `typecheck` script.
@@ -57,6 +57,10 @@ The table below is abbreviated; see [architecture.md §13](./architecture.md#13-
 | `src/rendering.ts`                                                   | TUI rendering helpers: `renderSubagentCall`, `renderSubagentResult`, `renderInteractiveStateSummary`.                                                                                                             |
 | `src/schemas.ts`                                                     | TypeBox schemas for tool parameter validation (`BaseParams`, `InteractiveParams`, etc.).                                                                                                                          |
 | `src/workflow*.ts`                                                   | Workflow tool/core/worker/job/UI modules. Worker execution is isolated from the parent thread but the VM is not a security boundary.                                                                              |
+| `src/layout-{core,presets,reconciler}.ts`                            | Pure sub-agent layout engine, preset validator and compiler, and operation planner. No I/O.                                                                                                                       |
+| `src/layout-{config,controller,runtime,hooks,state-store}.ts`        | Layout settings and preset files, the per-host controller, launch and lifecycle wiring, hot-path hooks, and the layout state file.                                                                                |
+| `src/layout-adapter-contract.ts`, `src/layout-adapters/*.ts`         | Layout adapter contract and one adapter per multiplexer backend (tmux full; others partial or none).                                                                                                              |
+| `src/layout-{command,viewer,viewer-source,viewer-script}.ts`         | `/subagent-layout` and overlay layout keys, and read-only viewer panes with their private socket feed.                                                                                                            |
 | `tests/test-utils.ts`                                                | `importFresh` helper used by tests to reset module-local state; session scopes and mux test state have separate cleanup.                                                                                          |
 
 ## Code conventions
@@ -281,6 +285,47 @@ remain process/session scoped and are retired rather than rehydrated.
   state is preserved, not migrated or rewritten; runtime operations requiring
   unsupported state fail closed.
 
+### Sub-agent layouts are off by default and root-only
+
+The user guide is [docs/layouts.md](./docs/layouts.md); the design is in
+[architecture.md §6.6](./architecture.md#66-sub-agent-layouts).
+
+- With the `layout` setting off, nothing may change: no controller is created,
+  `createPane` receives the same arguments, tool text is unchanged, and
+  `<cwd>/.pi/subagentura-layout.json` is never written. Hot paths (registries,
+  launch, poller) reach the layout only through `src/layout-hooks.ts`, whose
+  hooks are no-ops until the runtime installs them.
+- Only the root session manages a layout. Child Pi processes and in-process
+  sub-agent sessions (which load the extension again in the same process,
+  inside an orchestration context) must never create or touch a controller.
+- A launch never fails because of the layout. Keep `reserve` synchronous and
+  I/O-free, call `bindReservation` right after `createPane`, release the
+  reservation in a `finally`, and retry a failed placed `createPane` once
+  without placement (never after an unconfirmed allocation).
+- `layout-core.ts`, `layout-presets.ts`, and `layout-reconciler.ts` are pure:
+  time is injected, and `tests/layout-core-boundary.test.ts` rejects any import
+  outside them and `assert-never`. Drift observed from the backend must never
+  produce corrective operations; it is adopted or escalates the host to a
+  manual mode, and the automatic restore is then skipped.
+- Ignored layout values, including a bad `--subagentura-layout` flag or an
+  unknown preset id, become one TUI warning each only from the
+  `activateLayoutSession` read at root `session_start` (skipped when the
+  `layout` value is plainly off). Every other layout-settings read (poll tick,
+  commands, viewers) reports to the debug log only; keep it that way so a bad
+  value cannot warn on every tick.
+- `layout-viewers`, `layout-focus`, and `layout-workflow-agents=viewer` are
+  global-only, so a checked-out project cannot open viewer panes or move
+  focus. Preset ids and command arguments never enter telemetry (schema 11
+  only adds the `subagent-layout` command name).
+- Layout state is per parent session in its own file and lock. Never rewrite
+  an entry of another session, and never overwrite a file that is malformed or
+  has another schema version.
+- Viewer tokens travel only through the one-use mode-0600 bootstrap file;
+  never put them in argv, the environment, or a command typed into a pane.
+  Viewers are never written to `subagentura-state.json`.
+- Real tmux tests run only on generated private `-L` sockets and must kill
+  their servers and remove the socket files.
+
 ### Debug-skill trigger
 
 When Pi exposes the repository's `pi-subagentura-debug` skill, explicitly load it (`/skill:pi-subagentura-debug`) before diagnosing relevant errors. This includes unsupported schema or removed-field errors and read/write/rehydration failures for `.pi/subagentura-state.json`, `subagent_interactive` launch failures even when no pane was created, multiplexer failures, and missing artifacts or completion. This is prompt guidance for the agent, not runtime error interception; if the host does not expose the skill, use the repository documentation and do not claim it was automatically invoked.
@@ -330,6 +375,11 @@ src/
   artifact.ts                      # v2-only events, immutable outputs, current state schema
   interactive-tmux.ts              # InteractiveSubagentState, registry, mux dispatch
   multiplexer{,-contracts,-tmux,-zellij,-herdr,-rex,-wezterm}.ts # mux contracts/helpers and backends (tmux + Zellij + Herdr + Rex + WezTerm)
+  layout-{core,presets,reconciler}.ts # pure sub-agent layout engine, presets, planner
+  layout-{config,controller,runtime,hooks,state-store}.ts # layout settings, controller, lifecycle wiring, state file
+  layout-adapter-contract.ts       # layout adapter contract
+  layout-adapters/                 # one layout adapter per mux backend
+  layout-{command,viewer,viewer-source,viewer-script}.ts # /subagent-layout, overlay keys, read-only viewers
   subagent-artifact-cli.ts         # cli.mjs wrapper
   notifications.ts                 # shared output sanitization and completion classification
   rendering.ts                     # TUI render helpers

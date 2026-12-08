@@ -56,4 +56,62 @@ describe("protocol-v2 completion notifications", () => {
       "token [REDACTED]",
     );
   });
+
+  it("redacts hyphenated Anthropic keys whole", () => {
+    const key = `sk-ant-api03-${"A1b2_C3d4-".repeat(8)}xyz`;
+    expect(sanitizeOutput(`key=${key} next`)).toBe("key=[REDACTED] next");
+    expect(sanitizeOutput(`sk-ant-${"a".repeat(24)}`)).toBe("[REDACTED]");
+    // Too short to be a key.
+    expect(sanitizeOutput("sk-ant-api03-short")).toBe("sk-ant-api03-short");
+  });
+
+  it("redacts a whole PEM private key block, not just its header", () => {
+    const block = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEowIBAAKCAQEAuL0mXz5Yb9",
+      "c2VjcmV0LWtleS1tYXRlcmlhbA==",
+      "-----END RSA PRIVATE KEY-----",
+    ].join("\n");
+    expect(sanitizeOutput(`before\n${block}\nafter`)).toBe(
+      "before\n[REDACTED]\nafter",
+    );
+    const two = `${block}\nmiddle\n${block.replaceAll("RSA ", "")}`;
+    expect(sanitizeOutput(two)).toBe("[REDACTED]\nmiddle\n[REDACTED]");
+    // Without an END line the header alone is redacted, as before.
+    expect(sanitizeOutput("-----BEGIN PRIVATE KEY-----\nbody")).toBe(
+      "[REDACTED]\nbody",
+    );
+  });
+});
+
+describe("PEM redaction cost", () => {
+  it("stays linear for many repeated headers without END lines", () => {
+    const header = "-----BEGIN RSA PRIVATE KEY-----\n";
+    const text = header.repeat(Math.ceil(1_048_576 / header.length));
+    const started = performance.now();
+    const sanitized = sanitizeOutput(text);
+    const elapsed = performance.now() - started;
+    expect(sanitized).toBe("[REDACTED]\n".repeat(text.length / header.length));
+    // Loose bound: the old lazy body scan took seconds on this input.
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it("joins an END line only within the bounded window", () => {
+    const header = "-----BEGIN PRIVATE KEY-----";
+    const footer = "-----END PRIVATE KEY-----";
+    expect(sanitizeOutput(`${header}\n${"a".repeat(16_383)}${footer}`)).toBe(
+      "[REDACTED]",
+    );
+    expect(sanitizeOutput(`${header}\n${"a".repeat(16_384)}${footer}!`)).toBe(
+      `[REDACTED]\n${"a".repeat(16_384)}${footer}!`,
+    );
+    // A block runs to the first END line, a nested header included.
+    expect(sanitizeOutput(`${header}\nx\n${header}\ny\n${footer}\nz`)).toBe(
+      "[REDACTED]\nz",
+    );
+    // A footer fused onto the header does not close the block.
+    expect(sanitizeOutput(`${header}END PRIVATE KEY-----\nbody`)).toBe(
+      "[REDACTED]END PRIVATE KEY-----\nbody",
+    );
+  });
 });

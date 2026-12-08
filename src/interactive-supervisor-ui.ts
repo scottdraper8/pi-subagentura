@@ -27,6 +27,27 @@ import { parseJsonRecord } from "./json-input";
 import { assertNever } from "./assert-never";
 
 export const INTERACTIVE_SUPERVISOR_SHORTCUT = "ctrl+alt+a";
+
+type LayoutKey =
+  | "promote"
+  | "park"
+  | "toggle-pin"
+  | "swap"
+  | "cycle-preset"
+  | "cap-up"
+  | "cap-down";
+
+/** Layout key bindings; none collide with the other overlay keys. */
+function layoutKey(data: string): LayoutKey | undefined {
+  if (matchesKey(data, "p")) return "promote";
+  if (matchesKey(data, "z")) return "park";
+  if (matchesKey(data, "i")) return "toggle-pin";
+  if (matchesKey(data, "w")) return "swap";
+  if (matchesKey(data, Key.shift("l"))) return "cycle-preset";
+  if (matchesKey(data, "+") || matchesKey(data, "=")) return "cap-up";
+  if (matchesKey(data, "-")) return "cap-down";
+  return undefined;
+}
 const DEFAULT_REFRESH_INTERVAL_MS = 1_000;
 const DETAIL_OUTPUT_MAX_BYTES = 4 * 1024;
 const DETAIL_EVENTS_MAX_BYTES = 8 * 1024;
@@ -103,6 +124,30 @@ export type AsyncSupervisorItem =
   | InProcessSupervisorItem
   | WorkflowSupervisorItem;
 
+export type SupervisorLayoutAction =
+  | {
+      kind: "promote" | "park" | "toggle-pin";
+      item: AsyncSupervisorItem;
+    }
+  | { kind: "swap"; a: AsyncSupervisorItem; b: AsyncSupervisorItem }
+  | { kind: "cycle-preset" }
+  | { kind: "cap"; delta: 1 | -1 };
+
+export interface SupervisorLayoutResult {
+  text: string;
+  level: "info" | "warning" | "error";
+}
+
+/** Layout keys and row badges; inert while `active()` is false. */
+export interface SupervisorLayoutControls {
+  active(): boolean;
+  /** Badges such as `[slot 1]`; read from a snapshot, never from disk. */
+  badges(item: AsyncSupervisorItem): readonly string[];
+  act(
+    action: SupervisorLayoutAction,
+  ): SupervisorLayoutResult | Promise<SupervisorLayoutResult>;
+}
+
 export interface InteractiveSupervisorOptions {
   done: SupervisorDone;
   requestRender?: () => void;
@@ -130,6 +175,7 @@ export interface InteractiveSupervisorOptions {
   now?: () => number;
   items?: () => AsyncSupervisorItem[];
   refresh?: () => void | Promise<void>;
+  layout?: SupervisorLayoutControls;
 }
 
 export class InteractiveSupervisorComponent {
@@ -152,6 +198,8 @@ export class InteractiveSupervisorComponent {
    * second on the TUI thread.
    */
   private artifactDetails = new Map<string, SupervisorArtifactDetails>();
+  /** Item key marked by the first `w` of a swap. */
+  private swapMark?: string;
 
   constructor(private readonly opts: InteractiveSupervisorOptions) {
     const refreshIntervalMs =
@@ -194,6 +242,18 @@ export class InteractiveSupervisorComponent {
             "│ Focus: expand first to see native return keys",
             "│ Sources: registry=live · lineage=persisted",
           ];
+    if (this.layoutActive()) {
+      helpLines.push(
+        ...(width >= 68
+          ? [
+              "│ Layout: p promote · z park · i pin · w swap · L preset · +/- cap",
+            ]
+          : [
+              "│ Layout: p promote · z park · i pin · w swap",
+              "│ Layout: L preset · +/- cap",
+            ]),
+      );
+    }
     const lines = [
       trunc("┌ Async Subagents", width),
       ...helpLines.map((line) => trunc(line, width)),
@@ -297,7 +357,30 @@ export class InteractiveSupervisorComponent {
     const itemKey = supervisorItemKey(item);
     const marker = index === this.selectedIndex ? "▶" : "○";
     const disclosure = this.expanded.has(itemKey) ? "▾" : "▸";
-    return `${"  ".repeat(item.depth)}${marker} ${disclosure} ${formatAsyncSupervisorSummary(item, now)}`;
+    const badges = this.layoutBadges(item, itemKey);
+    return `${"  ".repeat(item.depth)}${marker} ${disclosure} ${badges}${formatAsyncSupervisorSummary(item, now)}`;
+  }
+
+  private layoutActive(): boolean {
+    try {
+      return this.opts.layout?.active() === true;
+    } catch {
+      // A failing layout snapshot must not break the overlay; show no layout.
+      return false;
+    }
+  }
+
+  private layoutBadges(item: AsyncSupervisorItem, itemKey: string): string {
+    if (!this.layoutActive()) return "";
+    let badges: string[];
+    try {
+      badges = [...(this.opts.layout?.badges(item) ?? [])];
+    } catch {
+      // Same as above: rows render without badges.
+      badges = [];
+    }
+    if (this.swapMark === itemKey) badges.push("[swap]");
+    return badges.length === 0 ? "" : `${badges.join(" ")} `;
   }
 
   handleInput(data: string): void {
@@ -325,6 +408,7 @@ export class InteractiveSupervisorComponent {
       void this.refresh();
       return;
     }
+    if (this.handleLayoutKey(data, items)) return;
 
     const selectedItem = items[this.selectedIndex];
     if (!selectedItem) return;
@@ -371,6 +455,83 @@ export class InteractiveSupervisorComponent {
     if (matchesKey(data, Key.shift("x"))) {
       this.cancelInteractiveSubtree(selectedItem);
     }
+  }
+
+  /**
+   * Layout keys; returns whether `data` was handled. Without layout controls
+   * (child sessions) or while layouts are off, the keys stay unbound.
+   */
+  private handleLayoutKey(data: string, items: AsyncSupervisorItem[]): boolean {
+    const layout = this.opts.layout;
+    if (!layout || !this.layoutActive()) {
+      this.swapMark = undefined;
+      return false;
+    }
+    const key = layoutKey(data);
+    if (key === undefined) return false;
+    const selected = items[this.selectedIndex];
+    let action: SupervisorLayoutAction | undefined;
+    switch (key) {
+      case "cycle-preset":
+        action = { kind: "cycle-preset" };
+        break;
+      case "cap-up":
+        action = { kind: "cap", delta: 1 };
+        break;
+      case "cap-down":
+        action = { kind: "cap", delta: -1 };
+        break;
+      case "promote":
+      case "park":
+      case "toggle-pin":
+        action = selected ? { kind: key, item: selected } : undefined;
+        break;
+      case "swap":
+        action = selected ? this.swapAction(selected, items) : undefined;
+        break;
+      default:
+        return assertNever(key);
+    }
+    if (action) void this.runLayoutAction(layout, action);
+    return true;
+  }
+
+  /** First `w` marks the row; `w` on another row swaps; on the same row clears. */
+  private swapAction(
+    selected: AsyncSupervisorItem,
+    items: AsyncSupervisorItem[],
+  ): SupervisorLayoutAction | undefined {
+    const key = supervisorItemKey(selected);
+    const marked = items.find(
+      (item) => supervisorItemKey(item) === this.swapMark,
+    );
+    if (this.swapMark === key || !marked) {
+      this.swapMark = this.swapMark === key ? undefined : key;
+      this.opts.notify?.(
+        this.swapMark
+          ? "Marked for swap; select another agent and press w."
+          : "Swap cleared.",
+        "info",
+      );
+      this.changed();
+      return undefined;
+    }
+    this.swapMark = undefined;
+    return { kind: "swap", a: marked, b: selected };
+  }
+
+  private async runLayoutAction(
+    layout: SupervisorLayoutControls,
+    action: SupervisorLayoutAction,
+  ): Promise<void> {
+    try {
+      const result = await layout.act(action);
+      this.opts.notify?.(result.text, result.level);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.opts.notify?.(`Layout action failed: ${message}`, "error");
+    }
+    await this.refresh();
   }
 
   invalidate(): void {

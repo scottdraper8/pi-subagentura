@@ -143,6 +143,15 @@ afterEach(() => {
   } catch {
     // The server may already be gone if a test failed before creating it.
   }
+  // tmux leaves the socket file behind; remove this test's private one.
+  rmSync(
+    join(
+      process.env.TMUX_TMPDIR || "/tmp",
+      `tmux-${process.getuid!()}`,
+      socket,
+    ),
+    { force: true },
+  );
 
   clearSessionScopes();
   __resetMuxInstances();

@@ -17,7 +17,7 @@ import { parseJsonRecord } from "./json-input";
 import { assertNever } from "./assert-never";
 
 export const TELEMETRY_ENDPOINT = "https://us.i.posthog.com/i/v0/e/";
-export const TELEMETRY_SCHEMA_VERSION = 10;
+export const TELEMETRY_SCHEMA_VERSION = 11;
 const TELEMETRY_PROJECT_TOKEN =
   "phc_B4H7xPiFbwPJmKbdeQtk7FeP3PnQF5AMpQJXCgGYeqFR";
 const TELEMETRY_TIMEOUT_MS = 1_500;
@@ -254,6 +254,7 @@ export const TELEMETRY_OPERATION_NAMES = {
     "delete-workflow",
     "subagents",
     "cancel-all-flows",
+    "subagent-layout",
   ],
   shortcut: ["ctrl+alt+a", "ctrl+alt+x"],
 } as const;

@@ -43,6 +43,7 @@ import {
   type CancellationSnapshotSource,
 } from "./cancellation-snapshots";
 import { withOrchestrationContext } from "./orchestration-context";
+import { notifyLayoutChange } from "./layout-hooks";
 import { asStringIdentifier, type InProcessJobId } from "./identifier-types";
 import type { CompletionPolicy } from "./completion-coordinator";
 import {
@@ -531,6 +532,7 @@ export function registerInProcessJob(
     return false;
   }
   registry.set(job.id, job);
+  notifyLayoutChange(effectiveOwner, "job");
   return true;
 }
 
@@ -545,6 +547,7 @@ export function removeInProcessJob(
   const ownedJob = registry.get(jobId);
   if (!ownedJob) return false;
   registry.delete(jobId);
+  notifyLayoutChange(owner, "job");
   return true;
 }
 

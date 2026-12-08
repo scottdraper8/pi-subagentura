@@ -19,6 +19,9 @@ const terminals = new Map();
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const terminalFile = (id, extension) => join(root, `${id}.${extension}`);
 let shuttingDown = false;
+// The surface the user sees focused. Splits and creates take focus unless
+// they pass focus:false; splitStealsFocus models servers that ignore it.
+let focusedSurfaceId = fixture.surfaceId;
 
 function terminalMetadata(id, field) {
   try {
@@ -202,7 +205,12 @@ async function handle({ method, params }) {
     case "system.capabilities":
       return { protocol: "cmux-socket", version: 2, methods: fixture.methods };
     case "system.identify":
-      return resultForCaller(params);
+      return fixture.reportFocus === false
+        ? resultForCaller(params)
+        : {
+            ...resultForCaller(params),
+            focused: { surface_id: focusedSurfaceId },
+          };
     case "system.top":
       return fixture.top;
     case "surface.list":
@@ -211,8 +219,16 @@ async function handle({ method, params }) {
       if (fixture.surfaceListDelayMs) await delay(fixture.surfaceListDelayMs);
       return listSurfaces();
     case "surface.create":
-    case "surface.split":
-      return allocateSurface(params);
+    case "surface.split": {
+      const created = allocateSurface(params);
+      if (
+        params.focus !== false ||
+        (method === "surface.split" && fixture.splitStealsFocus)
+      ) {
+        focusedSurfaceId = created.surface_id;
+      }
+      return created;
+    }
     case "surface.send_text":
     case "terminal.paste":
       writeInput(method, params);
@@ -221,6 +237,7 @@ async function handle({ method, params }) {
       sendKey(params);
       return {};
     case "surface.focus":
+      focusedSurfaceId = params.surface_id;
       return {};
     case "surface.close": {
       if (!params.force || fixture.rejectClose)
@@ -229,6 +246,7 @@ async function handle({ method, params }) {
       await stopTerminal(id);
       const index = surfaces.findIndex((item) => item.id === id);
       if (index !== -1) surfaces.splice(index, 1);
+      if (focusedSurfaceId === id) focusedSurfaceId = fixture.surfaceId;
       return { workspace_id: fixture.workspaceId, surface_id: id };
     }
     default:

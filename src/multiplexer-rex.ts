@@ -20,6 +20,7 @@ import {
   shellEscape,
 } from "./multiplexer-contracts";
 import { parseJsonValue } from "./json-input";
+import type { Direction, Placement } from "./layout-core";
 
 const REX_TIMEOUT_MS = 5_000;
 const REX_CREATE_TIMEOUT_MS = 10_000;
@@ -287,6 +288,41 @@ function safePaneId(paneId: string): string {
   return paneId;
 }
 
+/**
+ * Rex's names for split sides relative to the anchor block (the CLI
+ * reference documents right, left, above, and below for `run --split`).
+ */
+export const REX_SPLIT_SIDES: Readonly<Record<Direction, string>> =
+  Object.freeze({ right: "right", left: "left", down: "below", up: "above" });
+
+export type RexSplitPlacement = Extract<
+  Placement,
+  { kind: "split" } | { kind: "split-focused" }
+>;
+
+/** `run` split flags for a layout placement; `--ratio` is the new block's. */
+export function rexPlacementSplitArgs(
+  placement: RexSplitPlacement,
+  parentBlockId: string,
+): string[] {
+  const anchor = safePaneId(
+    placement.kind === "split" ? placement.anchorPaneId : parentBlockId,
+  );
+  const size = placement.sizePercent;
+  if (
+    size !== undefined &&
+    (!Number.isInteger(size) || size < 1 || size > 99)
+  ) {
+    throw new Error("Invalid Rex placement size");
+  }
+  return [
+    `--split=${REX_SPLIT_SIDES[placement.direction]}`,
+    ...(size === undefined ? [] : [`--ratio=${size}`]),
+    "--block",
+    anchor,
+  ];
+}
+
 export class RexMultiplexer implements Multiplexer {
   readonly name = "rex" as const;
   readonly capabilities = MUX_CAPABILITIES.rex;
@@ -313,6 +349,7 @@ export class RexMultiplexer implements Multiplexer {
     background: boolean;
     parentPane?: string;
     windowName?: string;
+    placement?: Placement;
   }): { paneId: string; windowName?: string; session: string; server: string } {
     validateMuxLaunchContext(this.name, opts.context);
     const context =
@@ -338,7 +375,17 @@ export class RexMultiplexer implements Multiplexer {
     ];
     // Keep Rex's login-shell environment so PATH reaches the child; this Bash
     // avoids its own startup files while remaining interactive for follow-ups.
-    if (!opts.background) {
+    // A layout placement hint, when given, replaces the background choice;
+    // a hidden hint opens the block in a new window, like background.
+    const placement =
+      opts.placement?.kind === "default" ? undefined : opts.placement;
+    const background =
+      placement === undefined ? opts.background : placement.kind === "hidden";
+    if (placement !== undefined && placement.kind !== "hidden") {
+      args.push(
+        ...rexPlacementSplitArgs(placement, opts.parentPane ?? context.blockId),
+      );
+    } else if (!background) {
       const parentPane = safePaneId(opts.parentPane ?? context.blockId);
       args.push("--split=right", "--block", parentPane);
     }
@@ -352,7 +399,7 @@ export class RexMultiplexer implements Multiplexer {
     const paneId = parseCreatedBlockId(output);
     return {
       paneId,
-      ...(opts.background ? { windowName: label } : {}),
+      ...(background ? { windowName: label } : {}),
       session: context.sessionId,
       server: context.server,
     };

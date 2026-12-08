@@ -21,6 +21,7 @@ import {
   type PaneRef,
 } from "./multiplexer-contracts";
 import { parseJsonRecord } from "./json-input";
+import type { Placement } from "./layout-core";
 
 const SOCKET_TIMEOUT_MS = 5_000;
 const CREATED_SURFACE_TIMEOUT_MS = 250;
@@ -92,7 +93,7 @@ function cmuxRequest(
   return parseResponse(output, id, method);
 }
 
-async function cmuxRequestAsync(
+export async function cmuxRequestAsync(
   path: string,
   method: string,
   params: Record<string, unknown> = {},
@@ -269,7 +270,7 @@ function sameUUID(value: unknown, id: string): boolean {
   return isCmuxId(value) && value.toLowerCase() === id.toLowerCase();
 }
 
-function listedSurfaces(
+export function listedSurfaces(
   result: Record<string, unknown>,
   workspaceId: string,
 ): Record<string, unknown>[] {
@@ -337,6 +338,78 @@ async function verifyCreatedSurface(
   throw new Error("cmux did not verify the created child surface");
 }
 
+export type CmuxSplitPlacement = Extract<
+  Placement,
+  { kind: "split" } | { kind: "split-focused" }
+>;
+
+/**
+ * `surface.split` parameters for a layout placement: the anchor must be a
+ * terminal surface already listed in the caller's workspace, and the split
+ * asks cmux not to move focus. cmux takes no split size, so a size hint is
+ * ignored.
+ */
+export function cmuxPlacementSplitParams(
+  placement: CmuxSplitPlacement,
+  context: { readonly session: string; readonly paneId: string },
+  existing: readonly Record<string, unknown>[],
+  cwd: string,
+): Record<string, unknown> {
+  const anchor =
+    placement.kind === "split" ? placement.anchorPaneId : context.paneId;
+  if (!isCmuxId(anchor) || !terminalSurface([...existing], anchor)) {
+    throw new Error("cmux placement anchor is not a listed terminal surface");
+  }
+  return {
+    workspace_id: context.session,
+    surface_id: anchor,
+    direction: placement.direction,
+    focus: false,
+    working_directory: cwd,
+  };
+}
+
+/** Servers where a `focus: false` split moved focus (process lifetime). */
+const neutralSplitFailed = new Set<string>();
+
+/** Whether anchored placement is latched off for this cmux server. */
+export function cmuxNeutralSplitFailed(server: string): boolean {
+  return neutralSplitFailed.has(server);
+}
+
+/**
+ * After a placed `focus: false` split, confirm the caller kept focus (the
+ * `focused` surface of system.identify). If focus moved, give it back and
+ * latch anchored placement off for this server; if focus cannot be
+ * confirmed, latch it off too. Never throws: the pane already exists.
+ */
+function keepCallerFocused(
+  server: string,
+  context: { readonly session: string; readonly paneId: string },
+): void {
+  let focused: unknown;
+  try {
+    const identity = cmuxRequest(server, "system.identify", {});
+    focused = record(identity.focused)
+      ? identity.focused.surface_id
+      : undefined;
+  } catch {
+    // An unreadable focus leaves the split unverified; latched below.
+    focused = undefined;
+  }
+  if (sameUUID(focused, context.paneId)) return;
+  neutralSplitFailed.add(server);
+  if (!isCmuxId(focused)) return;
+  try {
+    cmuxRequest(server, "surface.focus", {
+      workspace_id: context.session,
+      surface_id: context.paneId,
+    });
+  } catch {
+    // Best effort: the created pane is valid whether or not focus returns.
+  }
+}
+
 export class CmuxMultiplexer implements Multiplexer {
   readonly name = "cmux" as const;
   readonly capabilities = MUX_CAPABILITIES[this.name];
@@ -371,8 +444,21 @@ export class CmuxMultiplexer implements Multiplexer {
     if (!parent || !isCmuxId(parent.pane_id)) {
       throw new Error("cmux did not confirm the caller surface's pane");
     }
-    const method = background ? "surface.create" : "surface.split";
-    const params = background
+    // A layout placement hint, when given, replaces the background choice.
+    // Split hints are dropped once a placed split on this server moved
+    // focus, so the launch behaves as it would without a layout.
+    const latched =
+      neutralSplitFailed.has(server) &&
+      (opts.placement?.kind === "split" ||
+        opts.placement?.kind === "split-focused");
+    const placement =
+      opts.placement?.kind === "default" || latched
+        ? undefined
+        : opts.placement;
+    const hidden =
+      placement === undefined ? background : placement.kind === "hidden";
+    const method = hidden ? "surface.create" : "surface.split";
+    const params = hidden
       ? {
           workspace_id: context.session,
           pane_id: parent.pane_id,
@@ -380,13 +466,15 @@ export class CmuxMultiplexer implements Multiplexer {
           focus: false,
           working_directory: cwd,
         }
-      : {
-          workspace_id: context.session,
-          surface_id: context.paneId,
-          direction: "right",
-          focus: true,
-          working_directory: cwd,
-        };
+      : placement === undefined || placement.kind === "hidden"
+        ? {
+            workspace_id: context.session,
+            surface_id: context.paneId,
+            direction: "right",
+            focus: true,
+            working_directory: cwd,
+          }
+        : cmuxPlacementSplitParams(placement, context, existing, cwd);
     try {
       const created = cmuxRequest(server, method, params);
       const childId = created.surface_id;
@@ -400,6 +488,9 @@ export class CmuxMultiplexer implements Multiplexer {
         );
       }
       await verifyCreatedSurface(server, context.session, childId);
+      if (placement !== undefined && placement.kind !== "hidden") {
+        keepCallerFocused(server, context);
+      }
       return { paneId: childId, session: context.session, server };
     } catch (error) {
       throw new UnconfirmedPaneAllocationError(

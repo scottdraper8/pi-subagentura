@@ -180,6 +180,7 @@ These commands are intended for people at the Pi prompt.
 | `/subagents`        | Supervise all async work (`Ctrl+Alt+A`)                           |
 | `/delete-workflow`  | Delete a saved workflow by name or picker                         |
 | `/cancel-all-flows` | Cancel active jobs, workflows, and running interactive sub-agents |
+| `/subagent-layout`  | Show or change the sub-agent pane layout (off by default)         |
 
 ## Agent-facing tools
 
@@ -393,16 +394,20 @@ Install the optional settings panel once with:
 pi install npm:@juanibiapina/pi-extension-settings
 ```
 
-The extension exposes three settings: `max-depth`, `hide-agent-list`, and
-`telemetry`. Use `/extension-settings` for global settings. Whether a project
-value can override the global one is per-setting — see the scope rules below;
-`max-depth` and `telemetry` are project-overridable, while `hide-agent-list`
-alone remains global-only. The optional package's
+The extension exposes ten settings: `max-depth`, `hide-agent-list`, and
+`telemetry`, plus seven [sub-agent layout](#sub-agent-layouts) settings:
+`layout`, `layout-max-visible`, `layout-placement`, `layout-restore`,
+`layout-workflow-agents`, `layout-viewers`, and `layout-focus`. Use
+`/extension-settings` for global settings. Whether a project value can
+override the global one is per-setting — see the scope rules below;
+`max-depth`, `telemetry`, and the first five layout settings are
+project-overridable, while `hide-agent-list`, `layout-viewers`, and
+`layout-focus` are global-only. The optional package's
 `/extension-settings-local` command is not session-cwd-correct in the pinned
 `@juanibiapina/pi-extension-settings@0.9.1`: it resolves local settings from
 Node's process cwd instead of Pi's command context. Do not use that command for
-cross-project sessions. It also still renders a `hide-agent-list` row, but
-setting it there is a no-op because that setting is global-only. For a
+cross-project sessions. It also still renders rows for the global-only
+settings, but setting them there is a no-op. For a
 session-local `max-depth` or `telemetry`, edit
 `<session-cwd>/.pi/settings-extensions.json` manually, using the exact cwd of
 the Pi session. `max-depth` controls Orchestratorv2 lineage depth and defaults
@@ -417,7 +422,7 @@ project-overridable. Persisted `telemetry` values must be `"true"` or
 The running footer, list/status tools, and visual agent supervisor remain
 available.
 
-All three settings can also be configured without the panel. The global file
+All settings can also be configured without the panel. The global file
 `~/.pi/agent/settings-extensions.json` accepts these keys:
 
 ```json
@@ -431,7 +436,8 @@ All three settings can also be configured without the panel. The global file
 ```
 
 The project-local file `<project>/.pi/settings-extensions.json` is read for
-`max-depth` and `telemetry`; `hide-agent-list` remains global-only:
+`max-depth`, `telemetry`, and the project-overridable layout settings;
+`hide-agent-list` remains global-only:
 
 ```json
 {
@@ -456,6 +462,12 @@ Scope rules:
   defaults to `"true"` when neither scope supplies a valid value. Both
   persisted values are authoritative at project scope: local `"true"` and local
   `"false"` each override the global value.
+- `layout`, `layout-max-visible`, `layout-placement`, `layout-restore`, and
+  `layout-workflow-agents` are read project-local first, with the global file
+  as fallback; `layout-workflow-agents: "viewer"` is accepted only globally.
+  `layout-viewers` and `layout-focus` are global-only. A `/subagent-layout`
+  session override and the `--subagentura-layout` flag take precedence over
+  both files; see [Sub-agent layouts](docs/layouts.md#settings).
 
 An invalid persisted value never aborts a session. Every global or project
 file that is read is validated; malformed files or values are reported without
@@ -463,7 +475,10 @@ exposing file contents, the invalid candidate is ignored, and resolution
 continues to the next applicable scope or documented defaults (`max-depth` `2`, or `4` with `--split`,
 `hide-agent-list` `false`, `telemetry` `"true"`). The extension reports the
 ignored setting in the TUI at the start of a root session, and to the debug log
-otherwise.
+otherwise. Ignored layout values, a bad `--subagentura-layout` included, are
+reported the same way when the root session starts with a `layout` flag or
+value other than `off`; with layouts off they go only to the debug log. Layout defaults are listed in
+[Sub-agent layouts](docs/layouts.md#settings).
 
 Telemetry configuration has three source families: environment variables,
 persisted extension settings, and launch flags. The extension also exposes these
@@ -473,6 +488,7 @@ validated launch flags for advanced configurations:
 - `--split` — automatically decompose broad requests; requires `--orchestratorv2` without `--orchestrator`.
 - `--recursive-split` — consider further splits for individual parts; requires `--orchestratorv2 --split` and does not enable classifier advice.
 - `--subagentura-hide-agent-list` — force `hide-agent-list` on for the current run without changing the persisted global setting. It also works without the optional settings panel. The flag is on-only: it cannot override a persisted `hide-agent-list` of `true`, so to show the rows again clear the global setting.
+- `--subagentura-layout <id|off>` — use a sub-agent layout preset, or `off`, for the current run, ahead of any persisted or runtime `layout` choice. A value that is not `off` or a known preset id turns layouts off for the run, with one warning in the TUI at the start of the root session (and in the debug log).
 - `--subagentura-telemetry` — presence-only boolean flag, enabled by default; it
   is not an opt-out and does not bypass persisted telemetry precedence.
 - `--no-subagentura-telemetry` — presence-only opt-out for anonymous product analytics. The exact events and other opt-outs are documented in [Anonymous product telemetry](#anonymous-product-telemetry).
@@ -764,7 +780,7 @@ Parameters:
 
   Attached Zellij ownership limits are documented in [Rex multiplexer support](docs/rex-multiplexer.md).
 
-- `background` — defaults to `true`. On backends that support pane splits, use `false` to open a visible pane beside the parent instead of a background window or tab. Herdr Core opens an independent terminal with either value. Use the returned `attach` command to view it.
+- `background` — defaults to `true`. On backends that support pane splits, use `false` to open a visible pane beside the parent instead of a background window or tab. Herdr Core opens an independent terminal with either value. Use the returned `attach` command to view it. While a [sub-agent layout](#sub-agent-layouts) is active, omitting `background` lets the layout place the child; `true` starts it parked and `false` gives it priority for a visible slot.
 - `completionPolicy` — `"each"` (default) or `"group"`; group errors are eligible before the named barrier, while success and cancellation wait for it
 - `completionGroupId` — caller-declared named group ID required with `completionPolicy: "group"`; safe 1–128 character ID shared by related agents (max 32 members per group, 512 groups per parent session)
 
@@ -911,6 +927,46 @@ interactive children remain in the root registry, while descendant completion
 delivery remains owned by the Pi session that spawned that descendant.
 Cancelling a descendant therefore does not inject its completion into the root
 session, and cancellation preserves its artifact directory for later inspection.
+
+#### Sub-agent layouts
+
+A sub-agent layout arranges interactive children around the pane Pi runs in.
+Layouts are off by default; with the layout off, launches, tool text, status
+output, and files are unchanged. Turn one on for the session with
+`/subagent-layout use main-stack`, for one run with
+`pi --subagentura-layout grid`, or persistently with the `layout` setting.
+Built-in presets are `main-stack`, `grid`, `focus`, and `bottom-strip`; custom
+presets come from preset files or from other extensions through
+`registerSubagentLayoutPreset`.
+
+New agents take free slots, agents beyond the visible cap are parked rather
+than closed, and freed slots are refilled. When the work ends, the original
+arrangement is restored. Pane changes you make by hand are detected: the
+layout stops changing what you changed and skips the automatic restore. Only
+the root session manages a layout, and only around its own pane. tmux supports
+every layout operation. WezTerm, Zellij, Herdr, cmux, and Rex support only
+placement at creation by default (cmux only on servers that advertise
+focus-neutral splits), and Herdr Core has no layout support.
+
+`/subagent-layout` shows the status and changes the preset, cap, and placement
+(`--save global|project` also persists them), and promotes, swaps, pins,
+parks, or restores agents. While a layout is active, the `/subagents` overlay
+adds these keys:
+
+| Key        | Action                                                                    |
+| ---------- | ------------------------------------------------------------------------- |
+| `p`        | Promote the selected agent; open a read-only viewer for a job or workflow |
+| `z`        | Park the selected agent                                                   |
+| `i`        | Pin or unpin the selected agent                                           |
+| `w`        | Mark a row for a swap, then press `w` on the other row                    |
+| `L`        | Switch to the next preset                                                 |
+| `+` or `=` | Raise the visible cap                                                     |
+| `-`        | Lower the visible cap                                                     |
+
+Read-only viewer panes for in-process jobs, workflows, and agent artifacts are
+off unless the global `layout-viewers` setting allows them. See
+[Sub-agent layouts](docs/layouts.md) for presets, settings, the full command
+grammar, backend support, persistence, and the viewer security model.
 
 #### Sub-agent completion protocol
 
