@@ -28,8 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Report the failed `ps` stage, rejection reason, and elapsed inspection time
-  when mux discovery cannot verify process ancestry on macOS or Linux.
 - Deliver follow-ups through the control channel by default. The child's Pi
   receives them as user messages, so drafts in the child's editor are not
   disturbed and a leading `/` or `!` is literal. Children without a channel
@@ -45,6 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   poll continues as the fallback.
 - Use telemetry schema v11, which adds `transport` (`channel` or `mux`) to
   `interactive_message_sent`.
+
+## [4.5.1] - 2026-12-02
+
+### Added
+
+- Report verified native pane ownership at Pi session start. This report does
+  not authorize a launch.
+
+### Changed
+
+- Report the failed `ps` stage, rejection reason, and elapsed inspection time
+  when mux discovery cannot verify process ancestry on macOS or Linux.
+
+### Fixed
+
+- Keep Pi responsive during automatic mux discovery and Herdr Core child
+  creation, including command submission.
+- Bound concurrent Herdr Core process ancestry probes.
 
 ## [4.5.0] - 2026-11-30
 
