@@ -298,7 +298,7 @@ describe("send tool through the real control channel", () => {
       direction: "parent_to_child",
       transport: "channel",
       count: 1,
-      schema_version: 11,
+      schema_version: 12,
     });
   });
 

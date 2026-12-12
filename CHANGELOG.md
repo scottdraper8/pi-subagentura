@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support interactive Pi children in kitty (tested with kitty 0.51.1) through
+  remote control on a `unix:` `listen_on` socket. Background children open as
+  tabs in the parent's OS window and visible children as windows in the
+  parent's tab, without taking focus or changing layouts. Auto selection requires
+  `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, and a listed window in Pi's process
+  ancestry. Password-protected remote control is not supported.
 - Add an authenticated control channel between the parent and each
   interactive child. The child hosts a Unix socket in a private runtime
   directory, and both sides prove a per-child key before any command. The
@@ -28,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Auto mode now selects kitty in a kitty window whose `KITTY_LISTEN_ON` is a
+  `unix:` address and whose ownership is verified; it previously used detached
+  tmux there. When that window cannot be verified, auto blocks the launch. To
+  keep detached tmux, pass `mux: "tmux"` or unset `KITTY_LISTEN_ON` for Pi.
+- Use telemetry schema v11 for kitty values in `mux`, `requested_mux`, and
+  `parent_mux`. `terminal_program=kitty` remains a separate `TERM_PROGRAM`
+  observation.
 - Deliver follow-ups through the control channel by default. The child's Pi
   receives them as user messages, so drafts in the child's editor are not
   disturbed and a leading `/` or `!` is literal. Children without a channel
@@ -41,8 +54,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Poll a child's artifacts shortly after the child signals new events over the
   control channel. Artifacts remain the source of truth, and the five-second
   poll continues as the fallback.
-- Use telemetry schema v11, which adds `transport` (`channel` or `mux`) to
+- Use telemetry schema v12, which adds `transport` (`channel` or `mux`) to
   `interactive_message_sent`.
+
+## [4.5.2] - 2026-12-10
+
+### Fixed
+
+- Preserve Pi 1.9 codemode tool discovery when adding orchestrator or terminal
+  guidance to the system prompt ([#326](https://github.com/lmn451/pi-subagentura/pull/326)).
 
 ## [4.5.1] - 2026-12-02
 

@@ -124,7 +124,7 @@ describe("anonymous product telemetry", () => {
       $geoip_disable: true,
       $ip: "0.0.0.0",
       $lib: "pi-subagentura",
-      schema_version: 11,
+      schema_version: 12,
       mode: "orchestrator_v2",
       traffic_origin: "unknown",
     });
@@ -917,7 +917,7 @@ describe("anonymous product telemetry", () => {
       failure_operation: "pane_launch",
       spawn_duration_ms: 12_300,
       spawn_duration_bucket: "5-30s",
-      schema_version: 11,
+      schema_version: 12,
     });
   });
 
@@ -1413,7 +1413,7 @@ describe("anonymous product telemetry", () => {
       expect(JSON.stringify(payload)).not.toMatch(
         /task_text|persona|prompt|output|error_text|cwd|path|artifact_id|agent_id|raw_session_id|token|cost/i,
       );
-      expect(payload.properties.schema_version).toBe(11);
+      expect(payload.properties.schema_version).toBe(12);
     }
   });
 
@@ -1955,7 +1955,7 @@ describe("anonymous product telemetry", () => {
   });
 });
 
-it("emits supported mux values added through schema v10", () => {
+it("emits supported mux values under schema v12", () => {
   const session = createTelemetrySession(true);
   const started = buildTelemetryPayload(session, {
     event: "session_started",
@@ -1976,17 +1976,17 @@ it("emits supported mux values added through schema v10", () => {
     fallback_attempted: false,
   });
   expect(started.properties).toMatchObject({
-    schema_version: 11,
+    schema_version: 12,
     parent_mux: "herdr-core",
   });
   expect(launch.properties).toMatchObject({
-    schema_version: 11,
+    schema_version: 12,
     requested_mux: "herdr-core",
     mux: "herdr-core",
   });
 });
 
-it("emits cmux, added in schema v10, as a closed backend and parent observation", () => {
+it("emits cmux as a closed backend and parent observation in schema v12", () => {
   const session = createTelemetrySession(true);
   const root = buildTelemetryPayload(session, {
     event: "session_started",
@@ -2008,14 +2008,48 @@ it("emits cmux, added in schema v10, as a closed backend and parent observation"
     fallback_attempted: false,
   });
   expect(root.properties).toMatchObject({
-    schema_version: 11,
+    schema_version: 12,
     parent_mux: "cmux",
     terminal_program: "ghostty",
   });
   expect(launch.properties).toMatchObject({
-    schema_version: 11,
+    schema_version: 12,
     requested_mux: "cmux",
     mux: "cmux",
   });
   expect(JSON.stringify([root, launch])).not.toMatch(/CMUX_|\/tmp\/cmux/);
+});
+
+it("emits kitty as a closed backend and parent observation in schema v12", () => {
+  const session = createTelemetrySession(true);
+  const root = buildTelemetryPayload(session, {
+    event: "session_started",
+    parent_mux: "kitty",
+    terminal_program: "kitty",
+  });
+  const launch = buildTelemetryPayload(session, {
+    event: "agent_launch_resolved",
+    outcome: "started",
+    requested_execution: "interactive",
+    requested_mux: "kitty",
+    execution: "interactive",
+    mux: "kitty",
+    invocation_source: "interactive",
+    async: true,
+    depth: 1,
+    depth_bucket: "1",
+    completion_policy: "each",
+    fallback_attempted: false,
+  });
+  expect(root.properties).toMatchObject({
+    schema_version: 12,
+    parent_mux: "kitty",
+    terminal_program: "kitty",
+  });
+  expect(launch.properties).toMatchObject({
+    schema_version: 12,
+    requested_mux: "kitty",
+    mux: "kitty",
+  });
+  expect(JSON.stringify([root, launch])).not.toMatch(/KITTY_|unix:/);
 });
