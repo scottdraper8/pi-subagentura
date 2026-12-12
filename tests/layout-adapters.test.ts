@@ -11,7 +11,7 @@ import type { MuxName } from "../src/multiplexer-contracts";
 import { FakeTmux } from "./helpers/fake-layout-mux";
 import { describeLayoutAdapterContract } from "./helpers/layout-adapter-contract-kit";
 
-const NONE_BACKENDS: readonly MuxName[] = ["herdr-core"];
+const NONE_BACKENDS: readonly MuxName[] = ["herdr-core", "kitty"];
 
 for (const mux of NONE_BACKENDS) {
   describeLayoutAdapterContract(mux, () => ({
@@ -57,6 +57,7 @@ describe("layout adapter registry", () => {
         "cmux",
         "herdr",
         "herdr-core",
+        "kitty",
         "rex",
         "tmux",
         "wezterm",

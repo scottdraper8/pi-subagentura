@@ -8,6 +8,7 @@ import type { MuxName } from "../multiplexer-contracts";
 import { cmuxLayoutAdapter } from "./cmux";
 import { herdrLayoutAdapter } from "./herdr";
 import { herdrCoreLayoutAdapter } from "./herdr-core";
+import { kittyLayoutAdapter } from "./kitty";
 import { rexLayoutAdapter } from "./rex";
 import { tmuxLayoutAdapter } from "./tmux";
 import { weztermLayoutAdapter } from "./wezterm";
@@ -22,6 +23,7 @@ export const LAYOUT_ADAPTERS: Readonly<Record<MuxName, LayoutAdapter>> =
     rex: rexLayoutAdapter,
     wezterm: weztermLayoutAdapter,
     cmux: cmuxLayoutAdapter,
+    kitty: kittyLayoutAdapter,
   });
 
 export function layoutAdapterFor(mux: MuxName): LayoutAdapter {

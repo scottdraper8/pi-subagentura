@@ -392,6 +392,7 @@ support is skipped, and the status shows it as a degradation.
 | cmux       | Placement beside the Pi pane only when the server advertises `surface.split` and `surface.split_off`; after a split that moves focus, focus is returned and placement stays off for that server. Hidden creation as unfocused tabs and membership observation.       | None       |
 | Rex        | Placement beside the Pi pane (negotiated sides and ratio); membership observation when the server reports block windows. No hidden creation or other operations.                                                                                                     | None       |
 | Herdr Core | None: each child is an independent terminal.                                                                                                                                                                                                                         | None       |
+| kitty      | None: kitty places each child with its own current layout.                                                                                                                                                                                                           | None       |
 
 Restore modes:
 

@@ -99,7 +99,7 @@ describe("operation telemetry", () => {
         outcome: "returned",
         result_status: "ok",
         duration_ms: 1_200,
-        schema_version: 11,
+        schema_version: 12,
         traffic_origin: "unknown",
       },
     });
@@ -275,7 +275,7 @@ describe("operation telemetry", () => {
     ]);
     expect(payloads[1].properties).toMatchObject({
       surface: "command",
-      schema_version: 11,
+      schema_version: 12,
     });
     expect(JSON.stringify(payloads)).not.toMatch(/private-preset|--save/);
   });

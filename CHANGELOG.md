@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Support interactive Pi children in kitty (tested with kitty 0.51.1) through
+  remote control on a `unix:` `listen_on` socket. Background children open as
+  tabs in the parent's OS window and visible children as windows in the
+  parent's tab, without taking focus or changing layouts. Auto selection requires
+  `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, and a listed window in Pi's process
+  ancestry. Password-protected remote control is not supported.
 - Add sub-agent layouts, off by default. A layout places interactive
   sub-agent panes around the root session's pane, parks agents beyond a
   visible cap, refills freed slots, detects manual pane changes, and restores
@@ -29,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pin, park, restore, and resume. The `/subagents` overlay adds the layout
   keys `p`, `z`, `i`, `w`, `L`, `+`/`=`, and `-` while a layout is active.
 - Add layout support for tmux (full; tmux 3.2 or later) and placement at
-  creation for WezTerm, Zellij, Herdr, cmux, and Rex. Herdr Core has none.
+  creation for WezTerm, Zellij, Herdr, cmux, and Rex. Herdr Core and kitty have
+  none.
 - Add opt-in read-only viewer panes for in-process jobs, workflow progress,
   and agent artifacts. Viewers stream over a private per-session socket with
   one-use tokens, and their text is redacted and stripped of terminal control
@@ -37,7 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Use telemetry schema v11, which adds the `subagent-layout` command to the
+- Auto mode now selects kitty in a kitty window whose `KITTY_LISTEN_ON` is a
+  `unix:` address and whose ownership is verified; it previously used detached
+  tmux there. When that window cannot be verified, auto blocks the launch. To
+  keep detached tmux, pass `mux: "tmux"` or unset `KITTY_LISTEN_ON` for Pi.
+- Use telemetry schema v11 for kitty values in `mux`, `requested_mux`, and
+  `parent_mux`. `terminal_program=kitty` remains a separate `TERM_PROGRAM`
+  observation.
+- Use telemetry schema v12, which adds the `subagent-layout` command to the
   operation allowlist. Preset ids and command arguments are not sent.
 - While a layout is active, describe the `subagent_interactive` `background`
   parameter in terms of the layout: omitted lets the layout place the agent,
@@ -45,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redact Anthropic keys in their hyphenated form (`sk-ant-api03-…`) and whole
   PEM private key blocks, from the BEGIN line through the END line, in
   sanitized output.
+
+## [4.5.2] - 2026-12-10
+
+### Fixed
+
+- Preserve Pi 1.9 codemode tool discovery when adding orchestrator or terminal
+  guidance to the system prompt ([#326](https://github.com/lmn451/pi-subagentura/pull/326)).
 
 ## [4.5.1] - 2026-12-02
 
